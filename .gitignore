@@ -1,0 +1,5 @@
+# Upstream mod source with the patch applied (made by tools/mod-checkout.sh).
+/mod/work/
+# Build output and downloaded files.
+/out/
+/.cache/

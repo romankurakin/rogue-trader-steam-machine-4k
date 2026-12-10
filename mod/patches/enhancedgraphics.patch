@@ -1,0 +1,345 @@
+diff --git a/Mod/Game/Passes.cs b/Mod/Game/Passes.cs
+index 49c886fe66dde0bab8f740a63803af13b4bb7a3b..2170a202bc7cdaea5682a01d39654bc9bfa1e2d3 100644
+--- a/Mod/Game/Passes.cs
++++ b/Mod/Game/Passes.cs
+@@ -40,7 +40,11 @@ public class UpscalePass(RenderPassEvent evt, Shader backupBlitShader) : Scripta
+         TextureHandle inputDepthHandle = builder.UseDepthBuffer(data.Resources.CameraDepthBuffer, DepthAccess.Read);
+         TextureHandle inputMvecHandle = builder.ReadTexture(data.Resources.CameraMotionVectorsRT);
+         TextureHandle inputOutputIntermediateHandle = builder.ReadWriteTexture(EnhancedGraphics.CameraColorUpscaled);
+-        TextureHandle outputColorHandle = builder.WriteTexture(data.Resources.CameraResolveColorBuffer);
++        // Write the upscaled frame into the non-scaled camera color buffer. After this pass, the mod sets
++        // CameraColorBuffer to this buffer, thus all the passes after it read the upscaled frame.
++        // Do not use CameraResolveColorBuffer. When the main camera is the last camera of the stack, that buffer
++        // is the back buffer, and the passes after this one read a texture that no pass wrote.
++        TextureHandle outputColorHandle = builder.WriteTexture(data.Resources.m_CameraNonScaledColorBuffer);
+ 
+         Assert.IsTrue(inputColorHandle.IsValid());
+         Assert.IsTrue(inputOutputIntermediateHandle.IsValid());
+@@ -89,11 +93,13 @@ public class UpscalePass(RenderPassEvent evt, Shader backupBlitShader) : Scripta
+         );
+ 
+         if (!evaluated) {
++            // If the upscaler cannot run, copy the frame into the texture that the upscaler writes.
++            // Then the passes after this one always read a complete frame.
+             FinalBlitter.Blit(
+                 context.cmd,
+                 _backupBlitMaterial,
+                 data.InputColor,
+-                data.InputOutputIntermediate,
++                data.InputDisplayResolution == data.InputRenderResolution ? data.InputOutputIntermediate : data.OutputColor,
+                 ColorSpace.Gamma,
+                 ColorSpace.Gamma,
+                 new(Vector2.zero, data.InputDisplayResolution),
+diff --git a/Mod/Game/Patches.cs b/Mod/Game/Patches.cs
+index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..e1aed5f0c2c5cdbf39f252e1a5908d8f72afe812 100644
+--- a/Mod/Game/Patches.cs
++++ b/Mod/Game/Patches.cs
+@@ -3,6 +3,7 @@ using Owlcat.Runtime.Visual.Waaagh;
+ using Owlcat.Runtime.Visual.Waaagh.Passes;
+ using Owlcat.Runtime.Visual.Waaagh.Passes.Base;
+ using Owlcat.Runtime.Visual.Waaagh.Passes.PostProcess;
++using Owlcat.Runtime.Visual.Waaagh.RendererFeatures.CustomPostProcess.Passes;
+ using Owlcat.Runtime.Visual.Waaagh.RendererFeatures.Highlighting.Passes;
+ using System;
+ using System.Collections.Generic;
+@@ -30,15 +31,17 @@ public static class PatchCustomUpscalePass {
+             __instance.EnqueuePass(_upscalePass);
+ 
+             // Ensure we have motion vectors (would otherwise be disabled due to TAA disabled).
+-            if (!__instance.m_ActiveRenderPassQueue.Any(x => x is CameraMotionVectorsPass)) {
+-                __instance.EnqueuePass(__instance.m_CameraMotionVectorsPass);
+-            }
+-
+-            if (!__instance.m_ActiveRenderPassQueue.Any(x => x is ObjectMotionVectorsPass)) {
+-                __instance.EnqueuePass(__instance.m_ObjectMotionVectorsPass);
+-            }
+-
+-            if (!__instance.m_ActiveRenderPassQueue.Any(x => x is CameraSetupPass)) {
++            // Put the motion vector passes at the same position in the queue as the game does.
++            // CameraMotionVectorsPass sets the global _CameraDepthRT to the live depth buffer and does not set it back.
++            // In the game, DeferredReflectionsPass runs after it and sets _CameraDepthRT to the depth copy again.
++            // At the end of the queue, transparent objects read the wrong depth and soft particles look opaque.
++            EnsureMotionVectorPasses(__instance);
++
++            // Set the camera matrices without jitter after the upscale, as the game does after TAA.
++            // Look for this pass instance, not for its type: the base CameraSetupPass is always in the queue.
++            // Without this pass, the passes after the upscale (for example, the outlines of hidden characters)
++            // use the jittered matrices.
++            if (!__instance.m_ActiveRenderPassQueue.Contains(__instance.m_CameraSetupAfterTaa)) {
+                 __instance.EnqueuePass(__instance.m_CameraSetupAfterTaa);
+             }
+ 
+@@ -80,6 +83,31 @@ public static class PatchCustomUpscalePass {
+         }
+     }
+ 
++    private static void EnsureMotionVectorPasses(WaaaghRenderer renderer) {
++        List<ScriptableRenderPass> queue = renderer.m_ActiveRenderPassQueue;
++        bool hasCamera = queue.Any(x => x is CameraMotionVectorsPass);
++        bool hasObject = queue.Any(x => x is ObjectMotionVectorsPass);
++        if (hasCamera && hasObject) {
++            return;
++        }
++
++        // Vanilla order (AfterRenderingSkybox): CopyDepthAfterOpaqueDistortion, CameraMV, ObjectMV, DepthPyramid, SSSR,
++        // DeferredReflections (restores _CameraDepthRT to the depth copy), Fog, ...
++        int insertAt = queue.FindIndex(x =>
++            x is DepthPyramidPass || x is StochasticScreenSpaceReflectionsPass || x is DeferredReflectionsPass || x is FogPass);
++        if (insertAt < 0) {
++            insertAt = queue.Count;
++        }
++
++        if (!hasCamera) {
++            queue.Insert(insertAt++, renderer.m_CameraMotionVectorsPass);
++        }
++
++        if (!hasObject) {
++            queue.Insert(insertAt, renderer.m_ObjectMotionVectorsPass);
++        }
++    }
++
+     private static UpscalePass _upscalePass;
+     private static TransparentScreenParamsPass _screenParamsPass;
+ }
+@@ -108,6 +136,12 @@ public static class PatchUpscaleResolution {
+     [HarmonyPatch(typeof(WaaaghPipeline), nameof(WaaaghPipeline.InitializeCameraData))]
+     // This is called in multiple places: primary one is RenderCameraStack, for only the first camera.
+     private static void WaaaghPipeline_InitializeCameraData(RenderGraph ___m_RenderGraph, ref CameraData cameraData) {
++        // Only the upscaled main camera uses this texture. Other base cameras (for example, the character
++        // preview in the inventory) must not change its size. If they do, the GPU memory is allocated again each frame.
++        if (!Util.CanApplyPipelineChanges(cameraData)) {
++            return;
++        }
++
+         TextureDesc desc = Util.CreateColorTargetDesc("CameraColorUpscaled", cameraData.CameraTargetDescriptor, cameraData.NonScaledCameraTargetViewportSize);
+         if (!EnhancedGraphics.CameraColorUpscaled.IsValid()) {
+             EnhancedGraphics.CameraColorUpscaled = ___m_RenderGraph.CreateSharedTexture(desc, explicitRelease: true);
+@@ -165,6 +199,14 @@ public static class PatchCameraColorBufferAccess {
+         _dispatchedUpscale = false;
+     }
+ 
++    // A camera that renders outside a camera stack starts a new upscale.
++    // Overlay cameras in a stack keep the flag: one stack has only one upscale.
++    [HarmonyPrefix]
++    [HarmonyPatch(typeof(WaaaghPipeline), nameof(WaaaghPipeline.RenderSingleCamera), [typeof(ScriptableRenderContext), typeof(Camera)])]
++    private static void WaaaghPipeline_RenderSingleCamera() {
++        _dispatchedUpscale = false;
++    }
++
+     private static bool _dispatchedUpscale;
+ }
+ 
+@@ -190,6 +232,58 @@ public static class PatchFullResolutionPostProcessing {
+         } : current;
+ }
+ 
++[HarmonyPatch]
++public static class PatchFullResolutionCustomPostProcessing {
++    // CustomPostProcessPass (warp corruption, insanity, warp impact and other effects) runs after the upscale.
++    // It makes a temporary texture with the size of CameraTargetDescriptor, which is the render resolution.
++    // But after the upscale, CameraColorBuffer has the display resolution. Thus each active effect made the frame
++    // smaller and then larger again, and the image was blurred. This patch gives the temporary texture the display size.
++    // The compiler makes a closure class for this method. The patch finds its field by name and type.
++    private static readonly System.Reflection.FieldInfo _descField = typeof(CustomPostProcessPass)
++        .GetNestedTypes(AccessTools.all)
++        .Where(t => t.Name.Contains("DisplayClass"))
++        .SelectMany(t => t.GetFields(AccessTools.all))
++        .FirstOrDefault(f => f.Name == "desc" && f.FieldType == typeof(TextureDesc));
++
++    [HarmonyTranspiler]
++    [HarmonyPatch(typeof(CustomPostProcessPass), nameof(CustomPostProcessPass.RecordRenderGraph))]
++    private static IEnumerable<CodeInstruction> CustomPostProcessPass_RecordRenderGraph(IEnumerable<CodeInstruction> instructions) {
++        int patched = 0;
++        foreach (CodeInstruction inst in instructions) {
++            if (_descField != null && inst.StoresField(_descField)) {
++                yield return new(OpCodes.Ldarg_1);
++                yield return new(OpCodes.Call, AccessTools.Method(typeof(PatchFullResolutionCustomPostProcessing), nameof(ModifyDesc)));
++                patched++;
++            }
++
++            yield return inst;
++        }
++
++        if (patched == 0) {
++            UnityEngine.Debug.LogWarning("[EnhancedGraphics] CustomPostProcessPass desc store not found; full-res custom post FX fix inactive");
++        }
++    }
++
++    private static TextureDesc ModifyDesc(TextureDesc current, in RenderingData renderingData) =>
++        Util.CanApplyPipelineChanges(renderingData.CameraData) ? current with {
++            width = renderingData.CameraData.NonScaledCameraTargetViewportSize.x,
++            height = renderingData.CameraData.NonScaledCameraTargetViewportSize.y
++        } : current;
++}
++
++[HarmonyPatch]
++public static class PatchMotionVectorHistory {
++    // A new camera buffer has LastFrameId == 0 and an empty previous view-projection matrix.
++    // Then the first motion vectors after a resize are incorrect. Use the current matrix as the previous matrix.
++    [HarmonyPostfix]
++    [HarmonyPatch(typeof(CameraMotionVectorsPass), nameof(CameraMotionVectorsPass.Setup))]
++    private static void CameraMotionVectorsPass_Setup(CameraMotionVectorsPassData data, ref RenderingData renderingData) {
++        if (Util.CanApplyPipelineChanges(renderingData.CameraData) && renderingData.CameraData.CameraBuffer.LastFrameId == 0) {
++            data.PrevVP = data.UnjitteredVP;
++        }
++    }
++}
++
+ [HarmonyPatch]
+ public static class PatchMipBias {
+     [HarmonyPostfix]
+diff --git a/Mod/Main.cs b/Mod/Main.cs
+index a5c213ba451aadaa255aba8253f08b61843a0e64..c99e6ad7216606e8ed1f864ef7c51ad0ca53134e 100644
+--- a/Mod/Main.cs
++++ b/Mod/Main.cs
+@@ -26,7 +26,14 @@ public class EGSettings : UnityModManager.ModSettings {
+ 
+     public bool DebugSkipPostProcessing = false;
+     
+-    public bool FixParticleScale = true;
++    // This option sets the global _ScreenParams to the display size before transparent objects.
++    // The combat grid fill shader uses _ScreenParams to find its depth texture coordinates.
++    // When this option is on, the cell fill reads the wrong depth and you cannot see it. Thus the default is off.
++    public bool FixParticleScale = false;
++
++    // Older settings files do not have this field, thus it loads as false.
++    // When it is false, the mod sets FixParticleScale to false one time.
++    public bool MigratedScreenParamsFix = false;
+     
+     public bool DebugOptions = false;
+ 
+@@ -52,7 +59,7 @@ public static class EnhancedGraphics {
+     public static float GlobalMipBiasOffset => _settings.GlobalMipBiasOffset;
+ 
+     public static IUpscaler Upscaler => _settings.SelectedUpscaler switch {
+-        nameof(DlssUpscaler) => _dlss,
++        nameof(DlssUpscaler) when _dlss != null && !_dlss.Failed => _dlss,
+         _ => null
+     };
+ 
+@@ -73,6 +80,10 @@ public static class EnhancedGraphics {
+         Application.onBeforeRender += OnFrame;
+         
+         _settings = EGSettings.Load<EGSettings>(modEntry);
++        if (!_settings.MigratedScreenParamsFix) {
++            _settings.FixParticleScale = false;
++            _settings.MigratedScreenParamsFix = true;
++        }
+ 
+ #if DEBUG
+         modEntry.OnUnload = OnUnload;
+@@ -106,6 +117,11 @@ public static class EnhancedGraphics {
+         _settings.SelectedUpscaler = upscalerTypeOptions[upscalerIdx];
+         GUILayout.EndHorizontal();
+ 
++        if (_settings.SelectedUpscaler == nameof(DlssUpscaler) && _dlss != null && _dlss.Failed) {
++            GUILayout.Label("DLSS (NGX) failed to initialize, the game's own rendering is used. On AMD/Intel with OptiScaler: " +
++                "put nvngx_dlss.dll renamed to nvngx.dll next to WH40KRT.exe and restart the game.");
++        }
++
+         if (Upscaler != null) {
+             GUILayout.BeginHorizontal();
+             GUILayout.Label("Upscaler Preset");
+@@ -182,7 +198,7 @@ public static class EnhancedGraphics {
+             }
+             
+             GUILayout.BeginHorizontal();
+-            _settings.FixParticleScale = GUILayout.Toggle(_settings.FixParticleScale, "Fix particle scale (experimental)");
++            _settings.FixParticleScale = GUILayout.Toggle(_settings.FixParticleScale, "Fix particle scale (experimental, breaks combat grid fill)");
+             GUILayout.EndHorizontal();
+             
+             GUILayout.BeginHorizontal();
+diff --git a/Mod/Upscalers/DLSS.cs b/Mod/Upscalers/DLSS.cs
+index 9df489016f25cb04e15638e7d8afc4fd16f420bb..2d48e5c5e9cd0e186be72c3bcd91fdc49200445e 100644
+--- a/Mod/Upscalers/DLSS.cs
++++ b/Mod/Upscalers/DLSS.cs
+@@ -55,28 +55,35 @@ public class DlssUpscaler : IUpscaler {
+             FinalHeight = (uint)preset.DisplayResolution.y
+         };
+ 
++        // Calculate the flags again from zero for each preset. Do not add them to the old value.
++        EvaluationFlags newFlags = EvaluationFlags.None;
++
+         if (flags.HasFlag(UpscaleFlags.HDR)) {
+-            _evalFlags |= EvaluationFlags.IsHDR;
++            newFlags |= EvaluationFlags.IsHDR;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.MVRenderRes)) {
+-            _evalFlags |= EvaluationFlags.MVRenderRes;
++            newFlags |= EvaluationFlags.MVRenderRes;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.MVJitter)) {
+-            _evalFlags |= EvaluationFlags.MVJittered;
++            newFlags |= EvaluationFlags.MVJittered;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.DepthInverted)) {
+-            _evalFlags |= EvaluationFlags.DepthInverted;
++            newFlags |= EvaluationFlags.DepthInverted;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.AutoExposure)) {
+-            _evalFlags |= EvaluationFlags.AutoExposure;
++            newFlags |= EvaluationFlags.AutoExposure;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.AlphaUpscaling)) {
+-            _evalFlags |= EvaluationFlags.AlphaUpscaling;
++            newFlags |= EvaluationFlags.AlphaUpscaling;
++        }
++
++        if (newFlags != _evalFlags) {
++            EvalFlags = newFlags;
+         }
+ 
+         return true;
+@@ -92,7 +99,20 @@ public class DlssUpscaler : IUpscaler {
+             MVecScaleY = param.MvecScale.y,
+         };
+ 
++        if (Failed) {
++            return false;
++        }
++
+         bool firstInit = DLSS_Initialize(param.Mvec, Mode, _evalFlags);
++
++        // FIX (black/white screen when NGX can't start, e.g. AMD + OptiScaler without nvngx.dll): the native side
++        // returns true from DLSS_Initialize every time it *attempts* init. A second "first init" means the previous
++        // attempt failed; evaluation would silently never write the output. Disable the upscaler instead.
++        if (firstInit && _initAttempts++ > 0) {
++            Failed = true;
++            UnityEngine.Debug.LogError("[EnhancedGraphics] DLSS/NGX failed to initialize; falling back to the game's own rendering.");
++            return false;
++        }
+         if (firstInit) {
+             Vector2 displayResolution = new(Screen.width, Screen.height);
+             
+@@ -126,6 +146,9 @@ public class DlssUpscaler : IUpscaler {
+         return true;
+     }
+ 
++    public bool Failed { get; private set; }
++    private int _initAttempts;
++
+     private UpscalePreset[] _availablePresets;
+     private Vector2 _availablePresetsResolution;
+ 
+diff --git a/Native/EnhancedGraphics_Native.vcxproj b/Native/EnhancedGraphics_Native.vcxproj
+index 226317a8f43f23ad2a6f7a9a991f7125e09ce705..ea5d25a94d29590f09dd72bde3e445e3b30d1816 100644
+--- a/Native/EnhancedGraphics_Native.vcxproj
++++ b/Native/EnhancedGraphics_Native.vcxproj
+@@ -26,7 +26,11 @@
+     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+     <ProjectName>EnhancedGraphics_Native</ProjectName>
+   </PropertyGroup>
+-  <Import Project="$(MSBuildProjectDirectory)\..\GamePath.props" />
++  <Import Project="$(MSBuildProjectDirectory)\..\GamePath.props" Condition="Exists('$(MSBuildProjectDirectory)\..\GamePath.props')" />
++  <!-- Without a local game install (for example, in CI), put the DLL into out\ next to the solution. -->
++  <PropertyGroup Condition="'$(ModDir)' == ''">
++    <ModDir>$(MSBuildProjectDirectory)\..\out</ModDir>
++  </PropertyGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+     <ConfigurationType>DynamicLibrary</ConfigurationType>

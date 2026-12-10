@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# The upstream mod uses CRLF line endings. Keep the patch bytes as they are.
+*.patch -text
