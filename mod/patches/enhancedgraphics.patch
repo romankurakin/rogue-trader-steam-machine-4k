@@ -1,0 +1,3569 @@
+diff --git a/Mod/Game/ClothMask.cs b/Mod/Game/ClothMask.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f023368c5264c4fb0745d053eaea3ac2f8d071db
+--- /dev/null
++++ b/Mod/Game/ClothMask.cs
+@@ -0,0 +1,159 @@
++﻿using System.Collections.Generic;
++using Owlcat.Runtime.Core.Physics.PositionBasedDynamics;
++using Owlcat.Runtime.Core.Physics.PositionBasedDynamics.Scene;
++using Owlcat.Runtime.Visual.Waaagh.RendererFeatures.Highlighting;
++using UnityEngine;
++using UnityEngine.Rendering;
++
++namespace EnhancedGraphics.Game;
++
++// Makes a mask of the cloth (capes, robes, banners) for the upscaler.
++//
++// The game moves cloth with a physics simulation on the GPU (PBD). The motion vectors do not include
++// this movement. Thus the upscaler uses old history for the cloth and leaves trails behind it.
++// The mask tells the upscaler to use less history for these pixels.
++//
++// The mask uses the highlighter shader of the game. It supports the PBD vertex data (keywords PBD_MESH and
++// PBD_SKINNING), alpha test and the cull mode of the material, the same as the outlines of the game.
++public static class ClothMask {
++    // Collects the visible cloth renderers. Call this one time each frame, before Draw.
++    // Returns false if there is no visible cloth. Then the upscale does not need a mask.
++    public static bool Collect(Camera camera) {
++        _renderers.Clear();
++        _cullingMask = camera.cullingMask;
++
++        if (PBD.s_SceneController is not PBDSceneController controller) {
++            return false;
++        }
++
++        // When the game time stops (pause), the simulation does not run and the cloth does not move.
++        // Then the cloth does not need the mask, and the upscaler can use all of its history.
++        // Wait for two frames, because the last frame before the pause can have movement.
++        if (PBD.UpdateMode == UpdateMode.GameTime && Time.timeScale <= 0f) {
++            if (++_pausedFrames > 2) {
++                return false;
++            }
++        } else {
++            _pausedFrames = 0;
++        }
++
++        // With GPU simulation, the game shows the mesh renderers and hides the skinned mesh renderers.
++        bool gpu = PBD.IsGpu;
++        _gpu = gpu;
++        foreach (PBDBodyBase body in controller.m_Bodies) {
++            if (body == null || !body.isActiveAndEnabled) {
++                continue;
++            }
++
++            switch (body) {
++                case PBDSkinnedBody skinned:
++                    if (gpu) {
++                        AddAll(skinned.MeshRenderers);
++                    } else {
++                        AddAll(skinned.SkinnedMeshRenderers);
++                    }
++                    break;
++                case PBDMeshBody mesh:
++                    Add(mesh.GetRenderer());
++                    break;
++            }
++        }
++
++        return _renderers.Count > 0;
++    }
++
++    // Draws the collected renderers into mask with the value 1. The depth test against the scene depth
++    // removes cloth that other objects hide. Clears the mask first.
++    public static void Draw(CommandBuffer cmd, RenderTargetIdentifier mask, RenderTargetIdentifier depth, Material material,
++        Matrix4x4 view, Matrix4x4 projection, Texture whiteTexture) {
++        cmd.SetRenderTarget(mask, depth);
++        cmd.ClearRenderTarget(clearDepth: false, clearColor: true, Color.clear);
++
++        // The passes before this one (for example, the blits of the outlines) can change the matrices.
++        // Use the camera matrices with jitter, the same as the pass that drew the cloth into the scene.
++        cmd.SetViewProjectionMatrices(view, projection);
++
++        cmd.SetGlobalFloat(HighlightConstantBuffer._ZTest, (float)CompareFunction.LessEqual);
++        cmd.SetGlobalFloat(HighlightConstantBuffer._ZWrite, 0f);
++        cmd.SetGlobalColor(HighlightConstantBuffer._Color, Color.white);
++        CoreUtils.SetKeyword(cmd, HighlightKeywords.VAT_ENABLED, false);
++
++        foreach (Renderer renderer in _renderers) {
++            renderer.GetSharedMaterials(_materials);
++            int count = Mathf.Min(_materials.Count, GetSubMeshCount(renderer));
++
++            for (int i = 0; i < count; i++) {
++                Material source = _materials[i];
++                if (source == null) {
++                    continue;
++                }
++
++                // With GPU simulation, only the cloth parts of the mesh use the PBD vertex data. The other parts
++                // (for example, armor in the same mesh) move with the motion vectors. Do not mark them.
++                if (_gpu && !source.IsKeywordEnabled(HighlightKeywords.PBD_MESH) &&
++                    !source.IsKeywordEnabled(HighlightKeywords.PBD_SKINNING)) {
++                    continue;
++                }
++
++                SetMaterialState(cmd, source, whiteTexture);
++                cmd.DrawRenderer(renderer, material, i, 0);
++            }
++        }
++
++        // The keywords are global. Set them back to off for the passes after this one.
++        CoreUtils.SetKeyword(cmd, HighlightKeywords._ALPHATEST_ON, false);
++        CoreUtils.SetKeyword(cmd, HighlightKeywords.PBD_MESH, false);
++        CoreUtils.SetKeyword(cmd, HighlightKeywords.PBD_SKINNING, false);
++
++        _materials.Clear();
++    }
++
++    // Copies the state of the cloth material that changes the shape of the cloth on the screen.
++    private static void SetMaterialState(CommandBuffer cmd, Material source, Texture whiteTexture) {
++        bool alphaTest = source.HasProperty(HighlightConstantBuffer._Alphatest) && source.GetFloat(HighlightConstantBuffer._Alphatest) > 0f;
++        CullMode cullMode = source.HasProperty(HighlightConstantBuffer._CullMode) ? (CullMode)source.GetFloat(HighlightConstantBuffer._CullMode) : CullMode.Back;
++        Texture baseMap = source.HasProperty(HighlightConstantBuffer._BaseMap) ? source.GetTexture(HighlightConstantBuffer._BaseMap) : null;
++        float cutoff = source.HasProperty(HighlightConstantBuffer._Cutoff) ? source.GetFloat(HighlightConstantBuffer._Cutoff) : 0f;
++
++        cmd.SetGlobalFloat(HighlightConstantBuffer._CullMode, (float)cullMode);
++        cmd.SetGlobalTexture(HighlightConstantBuffer._BaseMap, baseMap != null ? baseMap : whiteTexture);
++        cmd.SetGlobalFloat(HighlightConstantBuffer._Cutoff, cutoff);
++        CoreUtils.SetKeyword(cmd, HighlightKeywords._ALPHATEST_ON, alphaTest);
++        CoreUtils.SetKeyword(cmd, HighlightKeywords.PBD_MESH, source.IsKeywordEnabled(HighlightKeywords.PBD_MESH));
++        CoreUtils.SetKeyword(cmd, HighlightKeywords.PBD_SKINNING, source.IsKeywordEnabled(HighlightKeywords.PBD_SKINNING));
++    }
++
++    private static int GetSubMeshCount(Renderer renderer) {
++        Mesh mesh = renderer switch {
++            SkinnedMeshRenderer skinned => skinned.sharedMesh,
++            MeshRenderer => renderer.TryGetComponent(out MeshFilter filter) ? filter.sharedMesh : null,
++            _ => null
++        };
++        return mesh != null ? mesh.subMeshCount : 0;
++    }
++
++    private static void AddAll<T>(T[] renderers) where T : Renderer {
++        if (renderers == null) {
++            return;
++        }
++
++        foreach (T renderer in renderers) {
++            Add(renderer);
++        }
++    }
++
++    // isVisible is true if a camera (or a shadow map) needs the renderer in this frame. Other cameras (for example,
++    // the character preview in the inventory) draw other layers. Do not put their cloth into the mask.
++    private static void Add(Renderer renderer) {
++        if (renderer != null && renderer.enabled && renderer.isVisible && renderer.gameObject.activeInHierarchy &&
++            (_cullingMask & (1 << renderer.gameObject.layer)) != 0) {
++            _renderers.Add(renderer);
++        }
++    }
++
++    private static readonly List<Renderer> _renderers = [];
++    private static int _cullingMask;
++    private static bool _gpu;
++    private static int _pausedFrames;
++    private static readonly List<Material> _materials = [];
++}
+diff --git a/Mod/Game/FsrMenu.cs b/Mod/Game/FsrMenu.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..69b8a62c9819f89debf651fe320117bb0f0fee8e
+--- /dev/null
++++ b/Mod/Game/FsrMenu.cs
+@@ -0,0 +1,291 @@
++﻿using HarmonyLib;
++using Kingmaker.Localization;
++using Kingmaker.Localization.Enums;
++using Kingmaker.Settings;
++using Kingmaker.Settings.Entities;
++using Kingmaker.UI.Models.SettingsUI;
++using Kingmaker.UI.Models.SettingsUI.SettingAssets;
++using Kingmaker.UI.Models.SettingsUI.SettingAssets.Dropdowns;
++using Kingmaker.UI.Models.SettingsUI.UISettingsSheet;
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using UnityEngine;
++
++namespace EnhancedGraphics.Game;
++
++// The upscaler that the graphics menu of the game selects. The game saves the name of the value as text in
++// general_settings.json. Do not change the names.
++public enum FsrVersion {
++    Fsr31,
++    Fsr1,
++}
++
++// The FSR settings in the graphics menu of the game. The player selects the upscaler only in this menu:
++// "FSR version" selects FSR 3.1 or FSR 1, and "FSR mode" and "FSR sharpness" of the game apply to both versions.
++public static class FsrSettings {
++    // The full key in general_settings.json, the same form as the keys of the game. Without the mod, the game
++    // keeps the key in the file and does not use it.
++    private const string VersionKey = "settings.graphics.fsr-version";
++
++    // The setting is a settings entity of the game. Thus Apply, Cancel and the default values in the menu work
++    // the same as for the settings of the game. It is null until the game makes its settings.
++    public static SettingsEntityEnum<FsrVersion> Version {
++        get {
++            if (_version == null && !_versionFailed && SettingsRoot.Initialized) {
++                try {
++                    _version = new(SettingsRoot.Graphics.FsrMode.settingsController, VersionKey, FsrVersion.Fsr31);
++                } catch (Exception e) {
++                    // For example, the key is already in use. Then the mod uses FSR 3.1 when the FSR mode is not Off.
++                    _versionFailed = true;
++                    UnityEngine.Debug.LogError($"[EnhancedGraphics] Cannot make the FSR version setting: {e}");
++                }
++            }
++
++            return _version;
++        }
++    }
++
++    // True if NGX did not fail. Before the first upscale, the mod does not know yet. Then it is true.
++    public static bool Fsr31Available => !EnhancedGraphics.UpscalerFailed;
++
++    // The confirmed values. The renderer uses these values.
++    public static FsrMode Mode => SettingsRoot.Initialized ? SettingsRoot.Graphics.FsrMode.GetValue() : FsrMode.Off;
++
++    public static bool Fsr31Selected =>
++        SettingsRoot.Initialized &&
++        (Version?.GetValue() ?? FsrVersion.Fsr31) == FsrVersion.Fsr31 &&
++        Mode != FsrMode.Off;
++
++    // The FSR sharpness of the game. FSR 1 and FSR 3.1 both use the range 0 to 1, where 1 is the sharpest.
++    public static float Sharpness => SettingsRoot.Initialized ? Mathf.Clamp01(SettingsRoot.Graphics.FsrSharpness.GetValue()) : 0.0f;
++
++    // The values in the menu before Apply. The menu uses these values to make rows available or not available.
++    public static bool Fsr31SelectedInMenu =>
++        SettingsRoot.Initialized &&
++        Fsr31Available &&
++        (Version?.GetTempValue() ?? FsrVersion.Fsr31) == FsrVersion.Fsr31 &&
++        SettingsRoot.Graphics.FsrMode.GetTempValue() != FsrMode.Off;
++
++    private static SettingsEntityEnum<FsrVersion> _version;
++    private static bool _versionFailed;
++}
++
++// The "FSR version" row of the graphics menu. The values are "FSR 3.1" and "FSR 1", in the order of FsrVersion.
++public class UISettingsEntityDropdownFsrVersion : UISettingsEntityDropdown<FsrVersion> {
++    private static readonly string[] Values = ["FSR 3.1", "FSR 1"];
++
++    public override IReadOnlyList<string> LocalizedValues => Values;
++
++    // If FSR 3.1 is not available, the game uses FSR 1. Then the row shows FSR 1.
++    public override int GetIndexTempValue() =>
++        FsrSettings.Fsr31Available ? (int)GetTempValue() : (int)FsrVersion.Fsr1;
++
++    public override void SetIndexTempValue(int value) => SetTempValue(ToVersion(value));
++
++    public override void SetIndexValueAndConfirm(int value) => SetValueAndConfirm(ToVersion(value));
++
++    private static FsrVersion ToVersion(int index) => index == (int)FsrVersion.Fsr1 ? FsrVersion.Fsr1 : FsrVersion.Fsr31;
++}
++
++// Adds the "FSR version" row to the graphics menu of the game, directly before "FSR mode".
++[HarmonyPatch]
++public static class FsrMenu {
++    private const string TitleKey = "enhancedgraphics.fsr-version.title";
++    private const string TooltipKey = "enhancedgraphics.fsr-version.tooltip";
++
++    // The texts of the mod in all the languages of the game. The words are the same as in the FSR and
++    // antialiasing rows of the game. Other locales use English.
++    private static readonly Dictionary<string, Dictionary<Locale, string>> Texts = new() {
++        [TitleKey] = new() {
++            [Locale.enGB] = "FSR version",
++            [Locale.ruRU] = "Версия FSR",
++            [Locale.deDE] = "FSR-Version",
++            [Locale.frFR] = "Version FSR",
++            [Locale.esES] = "Versión FSR",
++            [Locale.trTR] = "FSR sürümü",
++            [Locale.zhCN] = "FSR版本",
++            [Locale.jaJP] = "FSRバージョン",
++        },
++        [TooltipKey] = new() {
++            [Locale.enGB] = "FSR 3.1 uses the previous frames to make each frame. It shows more detail, and the edges " +
++                "flicker less in motion. FSR 1 enlarges each frame alone. FSR mode and FSR sharpness apply to both versions.",
++            [Locale.ruRU] = "FSR 3.1 собирает каждый кадр из нескольких кадров. Деталей больше, края меньше мерцают " +
++                "в движении. FSR 1 увеличивает каждый кадр отдельно. Режим FSR и FSR резкость действуют на обе версии.",
++            [Locale.deDE] = "FSR 3.1 setzt jedes Bild aus den vorherigen Bildern zusammen. Es zeigt mehr Details, und " +
++                "Kanten flimmern in Bewegung weniger. FSR 1 vergrößert jedes Bild einzeln. FSR-Modus und FSR-Schärfe " +
++                "gelten für beide Versionen.",
++            [Locale.frFR] = "FSR 3.1 construit chaque image à partir des images précédentes. L'image a plus de détails, " +
++                "et les bords scintillent moins en mouvement. FSR 1 agrandit chaque image séparément. Le mode FSR et " +
++                "la netteté de la FSR s'appliquent aux deux versions.",
++            [Locale.esES] = "FSR 3.1 construye cada fotograma a partir de los anteriores. Muestra más detalle, y los " +
++                "bordes parpadean menos en movimiento. FSR 1 amplía cada fotograma por separado. El modo FSR y la " +
++                "nitidez FSR se aplican a ambas versiones.",
++            [Locale.trTR] = "FSR 3.1 her kareyi önceki karelerden oluşturur. Daha fazla ayrıntı gösterir ve hareket " +
++                "sırasında kenarlar daha az titrer. FSR 1 her kareyi ayrı ayrı büyütür. FSR modu ve FSR keskinliği " +
++                "iki sürüm için de geçerlidir.",
++            [Locale.zhCN] = "FSR 3.1 利用之前的多帧合成每一帧，细节更多，运动时边缘闪烁更少。FSR 1 单独放大每一帧。" +
++                "FSR模式和FSR清晰度对两个版本都有效。",
++            [Locale.jaJP] = "FSR 3.1 は過去のフレームを使って各フレームを生成します。細部が増え、動きのある場面で輪郭の" +
++                "ちらつきが減ります。FSR 1 は各フレームを個別に拡大します。FSRモードとFSRシャープネスは両方の" +
++                "バージョンに適用されます。",
++        },
++    };
++
++    private static readonly Dictionary<Locale, string> NotAvailableReason = new() {
++        [Locale.enGB] = "FSR 3.1 is not available because NGX did not start. The game uses FSR 1. " +
++            "For details, read EnhancedGraphics_Native.log in the mod folder.",
++        [Locale.ruRU] = "FSR 3.1 недоступен: NGX не запустился. Игра использует FSR 1. " +
++            "Подробности в файле EnhancedGraphics_Native.log в папке мода.",
++        [Locale.deDE] = "FSR 3.1 ist nicht verfügbar, weil NGX nicht gestartet ist. Das Spiel verwendet FSR 1. " +
++            "Details stehen in EnhancedGraphics_Native.log im Mod-Ordner.",
++        [Locale.frFR] = "FSR 3.1 n'est pas disponible, car NGX n'a pas démarré. Le jeu utilise FSR 1. " +
++            "Pour plus de détails, consultez EnhancedGraphics_Native.log dans le dossier du mod.",
++        [Locale.esES] = "FSR 3.1 no está disponible porque NGX no se inició. El juego usa FSR 1. " +
++            "Para más detalles, consulta EnhancedGraphics_Native.log en la carpeta del mod.",
++        [Locale.trTR] = "NGX başlamadığı için FSR 3.1 kullanılamıyor. Oyun FSR 1 kullanıyor. " +
++            "Ayrıntılar için mod klasöründeki EnhancedGraphics_Native.log dosyasına bak.",
++        [Locale.zhCN] = "NGX未能启动，FSR 3.1不可用。游戏使用FSR 1。详情请查看模组文件夹中的EnhancedGraphics_Native.log。",
++        [Locale.jaJP] = "NGXが起動しなかったため、FSR 3.1は使用できません。ゲームはFSR 1を使用します。" +
++            "詳細はModフォルダー内のEnhancedGraphics_Native.logを確認してください。",
++    };
++
++    private static readonly Dictionary<Locale, string> AntiAliasingReason = new() {
++        [Locale.enGB] = "FSR 3.1 does its own antialiasing.",
++        [Locale.ruRU] = "FSR 3.1 сглаживает изображение сам.",
++        [Locale.deDE] = "FSR 3.1 übernimmt das Antialiasing selbst.",
++        [Locale.frFR] = "FSR 3.1 gère lui-même l'anticrénelage.",
++        [Locale.esES] = "FSR 3.1 aplica su propio antialiasing.",
++        [Locale.trTR] = "FSR 3.1 kenar yumuşatmayı kendisi yapar.",
++        [Locale.zhCN] = "FSR 3.1 自带抗锯齿。",
++        [Locale.jaJP] = "FSR 3.1 が独自にアンチエイリアシングを行います。",
++    };
++
++    [HarmonyPostfix]
++    [HarmonyPatch(typeof(UIGraphicsSettings), nameof(UIGraphicsSettings.LinkToSettings))]
++    private static void UIGraphicsSettings_LinkToSettings(UIGraphicsSettings __instance) {
++        Attach(__instance);
++    }
++
++    // The game calls this method when the settings window opens and after each change in the window.
++    // The game sets its own checks again in each call. This postfix adds the checks of the mod to them.
++    [HarmonyPostfix]
++    [HarmonyPatch(typeof(UIGraphicsSettings), nameof(UIGraphicsSettings.UpdateInteractable))]
++    private static void UIGraphicsSettings_UpdateInteractable(UIGraphicsSettings __instance) {
++        Attach(__instance);
++
++        if (_row != null) {
++            _row.ModificationAllowedCheck = () =>
++                FsrSettings.Fsr31Available && SettingsRoot.Graphics.FsrMode.GetTempValue() != FsrMode.Off;
++            // The sharpness row of the game has the same condition (FSR mode is not Off). Use its text.
++            _row.ModificationAllowedReason = FsrSettings.Fsr31Available
++                ? __instance.FsrSharpness.ModificationAllowedReason
++                : Text(NotAvailableReason);
++        }
++
++        // FSR 3.1 does the anti-aliasing. The mod turns off the anti-aliasing of the game while it upscales.
++        bool fsr31 = FsrSettings.Fsr31SelectedInMenu;
++        __instance.AntialiasingMode.ModificationAllowedCheck = _antiAliasingModeCheck.Wrap(__instance.AntialiasingMode.ModificationAllowedCheck);
++        __instance.AntialiasingQuality.ModificationAllowedCheck = _antiAliasingQualityCheck.Wrap(__instance.AntialiasingQuality.ModificationAllowedCheck);
++        if (fsr31) {
++            __instance.AntialiasingMode.ModificationAllowedReason = Text(AntiAliasingReason);
++            __instance.AntialiasingQuality.ModificationAllowedReason = Text(AntiAliasingReason);
++        }
++    }
++
++    // Makes the row one time, and puts it into the group of the "FSR mode" row. The game uses the same group
++    // objects for all settings windows. Thus the row stays in the menu until the game stops.
++    private static void Attach(UIGraphicsSettings ui) {
++        SettingsEntityEnum<FsrVersion> setting = FsrSettings.Version;
++        if (setting == null || ui?.FsrMode == null) {
++            return;
++        }
++
++        PutTexts();
++        if (!_localeHandlerAdded) {
++            // A new language loads a new text pack. Add the texts of the mod to it.
++            LocalizationManager.Instance.LocaleChanged += _ => PutTexts();
++            _localeHandlerAdded = true;
++        }
++
++        if (_row == null) {
++            _row = ScriptableObject.CreateInstance<UISettingsEntityDropdownFsrVersion>();
++            _row.name = "EnhancedGraphics_FsrVersion";
++            _row.hideFlags = HideFlags.DontUnloadUnusedAsset;
++            _row.m_Description = new LocalizedString { Key = TitleKey };
++            _row.m_TooltipDescription = new LocalizedString { Key = TooltipKey };
++            _row.m_ConsoleTooltipDescription = new LocalizedString { Key = TooltipKey };
++            _row.m_EncyclopediaDescription = [];
++            _row.m_SettingsPlatform = UISettingsEntityBase.UISettingsPlatform.Everywhere;
++        }
++
++        if (_row.Setting != setting) {
++            _row.LinkSetting(setting);
++        }
++
++        // The rows that the quality preset controls have a line at the left side. Continue the line of the
++        // "FSR mode" row, thus the row of the mod does not break it.
++        _row.m_ShowVisualConnection = ui.FsrMode.ShowVisualConnection;
++        _row.m_IAmSetHandler = false;
++
++        UISettingsGroup[] groups = global::Kingmaker.Game.Instance?.BlueprintRoot?.UISettingsRoot?.GraphicsSettings;
++        if (groups == null) {
++            return;
++        }
++
++        foreach (UISettingsGroup group in groups) {
++            if (group == null || group.SettingsList == null) {
++                continue;
++            }
++
++            if (group.SettingsList.Contains(_row)) {
++                return;
++            }
++
++            int index = Array.IndexOf(group.SettingsList, ui.FsrMode);
++            if (index >= 0) {
++                List<UISettingsEntityBase> list = [.. group.SettingsList];
++                list.Insert(index, _row);
++                group.SettingsList = [.. list];
++                return;
++            }
++        }
++    }
++
++    private static void PutTexts() {
++        if (LocalizationManager.Instance.CurrentPack is not { } pack) {
++            return;
++        }
++
++        foreach (KeyValuePair<string, Dictionary<Locale, string>> text in Texts) {
++            pack.PutString(text.Key, Text(text.Value, pack.Locale));
++        }
++    }
++
++    private static string Text(Dictionary<Locale, string> texts) => Text(texts, LocalizationManager.Instance.CurrentLocale);
++
++    private static string Text(Dictionary<Locale, string> texts, Locale locale) =>
++        texts.TryGetValue(locale, out string text) ? text : texts[Locale.enGB];
++
++    // Adds "FSR 3.1 is not selected" to a check of the game. The game sets a new check in each call of
++    // UpdateInteractable, but it does not set a check for some rows. Thus the wrapper keeps the last check of the
++    // game and does not wrap itself.
++    private sealed class AntiAliasingCheck {
++        private Func<bool> _original;
++        private Func<bool> _check;
++
++        public Func<bool> Wrap(Func<bool> current) {
++            _check ??= () => !FsrSettings.Fsr31SelectedInMenu && (_original?.Invoke() ?? true);
++            if (current != _check) {
++                _original = current;
++            }
++
++            return _check;
++        }
++    }
++
++    private static readonly AntiAliasingCheck _antiAliasingModeCheck = new();
++    private static readonly AntiAliasingCheck _antiAliasingQualityCheck = new();
++    private static UISettingsEntityDropdownFsrVersion _row;
++    private static bool _localeHandlerAdded;
++}
+diff --git a/Mod/Game/Passes.cs b/Mod/Game/Passes.cs
+index 49c886fe66dde0bab8f740a63803af13b4bb7a3b..26a5aa010c343d640fd04dc6a15e3d7bf3b8bae6 100644
+--- a/Mod/Game/Passes.cs
++++ b/Mod/Game/Passes.cs
+@@ -1,17 +1,19 @@
+ ﻿using System;
+ using System.Collections.Generic;
+ using EnhancedGraphics.Upscalers;
++using Owlcat.Runtime.Visual;
+ using Owlcat.Runtime.Visual.Waaagh;
+ using Owlcat.Runtime.Visual.Waaagh.Passes;
+ using Owlcat.Runtime.Visual.Waaagh.Passes.PostProcess;
+ using UnityEngine;
++using UnityEngine.Experimental.Rendering;
+ using UnityEngine.Assertions;
+ using UnityEngine.Rendering.RenderGraphModule;
+ using UnityEngine.Rendering;
+ 
+ namespace EnhancedGraphics.Game;
+ 
+-public class UpscalePass(RenderPassEvent evt, Shader backupBlitShader) : ScriptableRenderPass<UpscalePass.PassData>(evt) {
++public class UpscalePass(RenderPassEvent evt, Shader backupBlitShader, Shader clothMaskShader) : ScriptableRenderPass<UpscalePass.PassData>(evt) {
+     public override string Name => nameof(UpscalePass);
+ 
+     public class PassData : PassDataBase {
+@@ -24,23 +26,33 @@ public class UpscalePass(RenderPassEvent evt, Shader backupBlitShader) : Scripta
+         public TextureHandle InputMvec;
+         public TextureHandle InputOutputIntermediate;
+         public TextureHandle OutputColor;
++        public TextureHandle ClothMask;
+ 
+         public Vector2 InputJitter;
+         public Vector2 InputMvecScale;
++        public float InputSharpness;
++        public bool Reset;
++        public Matrix4x4 ViewMatrix;
++        public Matrix4x4 ProjectionMatrix;
+     }
+ 
+     public override void Setup(RenderGraphBuilder builder, PassData data, ref RenderingData renderingData) {
+         builder.AllowPassCulling(false);
+-        
++
++        ref CameraData cameraData = ref renderingData.CameraData;
+         data.InputUpscaler = EnhancedGraphics.Upscaler;
+-        data.InputRenderResolution = renderingData.CameraData.ScaledCameraTargetViewportSize;
+-        data.InputDisplayResolution = renderingData.CameraData.NonScaledCameraTargetViewportSize;
++        data.InputRenderResolution = cameraData.ScaledCameraTargetViewportSize;
++        data.InputDisplayResolution = cameraData.NonScaledCameraTargetViewportSize;
+ 
+         TextureHandle inputColorHandle = builder.ReadTexture(data.Resources.CameraColorBuffer);
+         TextureHandle inputDepthHandle = builder.UseDepthBuffer(data.Resources.CameraDepthBuffer, DepthAccess.Read);
+         TextureHandle inputMvecHandle = builder.ReadTexture(data.Resources.CameraMotionVectorsRT);
+         TextureHandle inputOutputIntermediateHandle = builder.ReadWriteTexture(EnhancedGraphics.CameraColorUpscaled);
+-        TextureHandle outputColorHandle = builder.WriteTexture(data.Resources.CameraResolveColorBuffer);
++        // Write the upscaled frame into the non-scaled camera color buffer. After this pass, the mod sets
++        // CameraColorBuffer to this buffer, thus all the passes after it read the upscaled frame.
++        // Do not use CameraResolveColorBuffer. When the main camera is the last camera of the stack, that buffer
++        // is the back buffer, and the passes after this one read a texture that no pass wrote.
++        TextureHandle outputColorHandle = builder.WriteTexture(data.Resources.m_CameraNonScaledColorBuffer);
+ 
+         Assert.IsTrue(inputColorHandle.IsValid());
+         Assert.IsTrue(inputOutputIntermediateHandle.IsValid());
+@@ -52,8 +64,25 @@ public class UpscalePass(RenderPassEvent evt, Shader backupBlitShader) : Scripta
+         data.InputOutputIntermediate = inputOutputIntermediateHandle;
+         data.OutputColor = outputColorHandle;
+ 
+-        data.InputJitter = renderingData.CameraData.CameraBuffer.Jitter * EnhancedGraphics.JitterScaleToUpscale;
++        data.InputJitter = cameraData.CameraBuffer.Jitter * EnhancedGraphics.JitterScaleToUpscale;
+         data.InputMvecScale = data.InputRenderResolution * EnhancedGraphics.MvecScaleToUpscale;
++        // The FSR sharpness of the game menu. FSR 3.1 sharpens the output when the value is more than 0.
++        data.InputSharpness = FsrSettings.Sharpness;
++        data.Reset = UpscaleHistory.NeedsReset(cameraData.Camera);
++
++        data.ClothMask = TextureHandle.nullHandle;
++        if (_clothMaskMaterial != null && ClothMask.Collect(cameraData.Camera)) {
++            TextureDesc desc = RenderingUtils.CreateTextureDesc("ClothReactiveMask", cameraData.CameraTargetDescriptor);
++            desc.width = (int)data.InputRenderResolution.x;
++            desc.height = (int)data.InputRenderResolution.y;
++            desc.colorFormat = GraphicsFormat.R8_UNorm;
++            desc.depthBufferBits = DepthBits.None;
++            desc.filterMode = FilterMode.Point;
++            desc.wrapMode = TextureWrapMode.Clamp;
++            data.ClothMask = builder.CreateTransientTexture(in desc);
++            data.ViewMatrix = cameraData.GetViewMatrix();
++            data.ProjectionMatrix = cameraData.GetProjectionMatrix();
++        }
+     }
+ 
+     public override void Render(PassData data, RenderGraphContext context) {
+@@ -64,69 +93,103 @@ public class UpscalePass(RenderPassEvent evt, Shader backupBlitShader) : Scripta
+         RenderTexture outputRt = data.OutputColor;
+ 
+         // How this works:
+-        //
+-        // 1. We are immediately calling DlssEvaluate, which, on C++ side, will 'queue' our evaluate operation.
+-        //    It needs to be queued because command buffer is actually being played back on a different thread at a later time.
+-        // 2. On C++ side, we hook OMSetRenderTargets.
+-        //    Once we see data.InputOutputIntermediate has been set as the render target, we know it's time to execute the upscale.
+-        // 3. We do an extra blit here (from intermediate -> outputcolor) to force Render Graph to play nicely with us.
+-        //    If we don't, we'll see Render Graph optimizing render targets such that our pass is never executed/ignored.
+-        //    There might be a better way to do this (you can see my attempts with IncrementUpdateCount) to save a bit of perf.
++        // 1. Evaluate gives the textures to the native DLL. The DLL keeps them in a packet with a number.
++        // 2. Evaluate records a plugin event with this number into the command buffer.
++        // 3. Later, Unity runs the command buffer on its render thread. The event runs the upscale for this packet.
++        // When the render resolution is the same as the display resolution, the input and the output are the same
++        // texture. Then the upscaler writes into an intermediate texture, and this pass copies it into the output.
++        bool sameSize = data.InputDisplayResolution == data.InputRenderResolution;
++
++        IntPtr clothMask = IntPtr.Zero;
++        if (data.ClothMask.IsValid()) {
++            ClothMask.Draw(context.cmd, data.ClothMask, data.InputDepth, _clothMaskMaterial,
++                data.ViewMatrix, data.ProjectionMatrix, context.defaultResources.whiteTexture);
++            RenderTexture clothMaskRt = data.ClothMask;
++            clothMask = clothMaskRt.GetNativeTexturePtr();
++        }
+ 
+         UpscaleOptionalParams param = new() {
+             Depth = inputDepthRt.GetNativeDepthBufferPtr(),
+             Mvec = inputMvecRt.GetNativeTexturePtr(),
++            BiasMask = clothMask,
+             Jitter = data.InputJitter,
+             MvecScale = data.InputMvecScale,
+-            Reset = false
++            Reset = data.Reset
+         };
+ 
+-        bool evaluated = data.InputUpscaler.Evaluate(
++        bool evaluated = data.InputUpscaler != null && data.InputUpscaler.Evaluate(
++            context.cmd,
+             inputColorRt.GetNativeTexturePtr(),
+-            data.InputDisplayResolution == data.InputRenderResolution ? inputOutputRt.GetNativeTexturePtr() : outputRt.GetNativeTexturePtr(),
+-            0.0f,
++            sameSize ? inputOutputRt.GetNativeTexturePtr() : outputRt.GetNativeTexturePtr(),
++            data.InputSharpness,
+             param
+         );
+ 
+         if (!evaluated) {
++            // The history of the upscaler did not get this frame. Do not continue it in the next frame.
++            UpscaleHistory.Invalidate();
++
++            // If the upscaler cannot run, copy the frame into the texture that the upscaler writes.
++            // Then the passes after this one always read a complete frame.
++            // Linear to linear: the blit does not change the HDR values.
+             FinalBlitter.Blit(
+                 context.cmd,
+                 _backupBlitMaterial,
+                 data.InputColor,
+-                data.InputOutputIntermediate,
+-                ColorSpace.Gamma,
+-                ColorSpace.Gamma,
++                sameSize ? data.InputOutputIntermediate : data.OutputColor,
++                ColorSpace.Linear,
++                ColorSpace.Linear,
+                 new(Vector2.zero, data.InputDisplayResolution),
+                 FinalBlitter.SamplerType.Bilinear
+             );
+         }
+-        
+-        context.cmd.IssuePluginEventAndData(NativeInterop.GetUnityEventFunc(),
+-            (int)NativeInterop.Events.RENDER, IntPtr.Zero);
+ 
+-        if (data.InputDisplayResolution == data.InputRenderResolution) {
++        if (sameSize) {
+             context.cmd.CopyTexture(inputOutputRt, outputRt);
+         }
+     }
+ 
+     private readonly Material _backupBlitMaterial = CoreUtils.CreateEngineMaterial(backupBlitShader);
++    private readonly Material _clothMaskMaterial = clothMaskShader != null ? CoreUtils.CreateEngineMaterial(clothMaskShader) : null;
+ }
+ 
+-public class TransparentScreenParamsPass(RenderPassEvent evt) : ScriptableRenderPass<TransparentScreenParamsPass.PassData>(evt) {
+-    public override string Name => nameof(TransparentScreenParamsPass);
+-    public class PassData : PassDataBase { public Vector4 ScreenParams; }
+-
+-    public override void Setup(RenderGraphBuilder builder, PassData data, ref RenderingData renderingData) {
+-        builder.AllowPassCulling(false);
+-        Vector2Int vs = renderingData.CameraData.NonScaledCameraTargetViewportSize;
+-        data.ScreenParams = new Vector4(vs.x, vs.y, 1f + 1f / vs.x, 1f + 1f / vs.y);
++// Decides when the upscaler must not use the history of the previous frames.
++public static class UpscaleHistory {
++    // A camera cut moves or turns the camera more than this in one frame.
++    private const float MaxMove = 10.0f;
++    private const float MaxTurnDegrees = 30.0f;
++    private const float MaxZoomDegrees = 5.0f;
++
++    public static bool NeedsReset(Camera camera) {
++        int frame = Time.frameCount;
++        Transform transform = camera.transform;
++        Vector3 position = transform.position;
++        Quaternion rotation = transform.rotation;
++
++        // A different camera, or the camera did not render in the previous frame (for example, a loading screen).
++        float fieldOfView = camera.fieldOfView;
++
++        bool reset = camera != _camera || frame - _frame > 1 || frame < _frame ||
++            (position - _position).sqrMagnitude > MaxMove * MaxMove ||
++            Quaternion.Angle(rotation, _rotation) > MaxTurnDegrees ||
++            Mathf.Abs(fieldOfView - _fieldOfView) > MaxZoomDegrees;
++
++        _camera = camera;
++        _frame = frame;
++        _position = position;
++        _rotation = rotation;
++        _fieldOfView = fieldOfView;
++        return reset;
+     }
+-    public override void Render(PassData data, RenderGraphContext context) {
+-        // This overwrites the global shader variable _ScreenParams, which is horrendous
+-        // but it seems like particles (and maybe other billboards) and HBAO are the only
+-        // things using it; this pass happens after HBAO
+-        context.cmd.SetGlobalVector(_screenParamsId, data.ScreenParams);
++
++    // The next call of NeedsReset returns true.
++    public static void Invalidate() {
++        _camera = null;
+     }
+ 
+-    private static readonly int _screenParamsId = Shader.PropertyToID("_ScreenParams");
+-}
+\ No newline at end of file
++    private static Camera _camera;
++    private static int _frame = -1;
++    private static Vector3 _position;
++    private static Quaternion _rotation;
++    private static float _fieldOfView;
++}
+diff --git a/Mod/Game/Patches.cs b/Mod/Game/Patches.cs
+index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..d02abaa99e3af63f1a46c90007fc94d35577cb60 100644
+--- a/Mod/Game/Patches.cs
++++ b/Mod/Game/Patches.cs
+@@ -3,6 +3,9 @@ using Owlcat.Runtime.Visual.Waaagh;
+ using Owlcat.Runtime.Visual.Waaagh.Passes;
+ using Owlcat.Runtime.Visual.Waaagh.Passes.Base;
+ using Owlcat.Runtime.Visual.Waaagh.Passes.PostProcess;
++using Owlcat.Runtime.Visual.Waaagh.RendererFeatures;
++using Owlcat.Runtime.Visual.Waaagh.RendererFeatures.CustomPostProcess.Passes;
++using Owlcat.Runtime.Visual.Waaagh.RendererFeatures.Highlighting;
+ using Owlcat.Runtime.Visual.Waaagh.RendererFeatures.Highlighting.Passes;
+ using System;
+ using System.Collections.Generic;
+@@ -23,40 +26,46 @@ public static class PatchCustomUpscalePass {
+     [HarmonyPostfix]
+     [HarmonyPatch(typeof(WaaaghRenderer), nameof(WaaaghRenderer.Setup))]
+     private static void WaaaghRenderer_Setup(WaaaghRenderer __instance, ScriptableRenderContext context, ref RenderingData renderingData) {
+-        _upscalePass ??= new(RenderPassEvent.BeforeRenderingPostProcessing - 20, __instance.Settings.Shaders.FinalBlitShader);
+-        _screenParamsPass ??= new(RenderPassEvent.BeforeRenderingTransparents - 1);
+-        
+         if (Util.CanApplyPipelineChanges(renderingData.CameraData)) {
++            _upscalePass ??= new(RenderPassEvent.BeforeRenderingPostProcessing - 20,
++                __instance.Settings.Shaders.FinalBlitShader, FindClothMaskShader(__instance));
++
+             __instance.EnqueuePass(_upscalePass);
+ 
+             // Ensure we have motion vectors (would otherwise be disabled due to TAA disabled).
+-            if (!__instance.m_ActiveRenderPassQueue.Any(x => x is CameraMotionVectorsPass)) {
+-                __instance.EnqueuePass(__instance.m_CameraMotionVectorsPass);
+-            }
+-
+-            if (!__instance.m_ActiveRenderPassQueue.Any(x => x is ObjectMotionVectorsPass)) {
+-                __instance.EnqueuePass(__instance.m_ObjectMotionVectorsPass);
+-            }
+-
+-            if (!__instance.m_ActiveRenderPassQueue.Any(x => x is CameraSetupPass)) {
++            // Put the motion vector passes at the same position in the queue as the game does.
++            // CameraMotionVectorsPass sets the global _CameraDepthRT to the live depth buffer and does not set it back.
++            // In the game, DeferredReflectionsPass runs after it and sets _CameraDepthRT to the depth copy again.
++            // At the end of the queue, transparent objects read the wrong depth and soft particles look opaque.
++            EnsureMotionVectorPasses(__instance);
++
++            // Set the camera matrices without jitter after the upscale, as the game does after TAA.
++            // Look for this pass instance, not for its type: the base CameraSetupPass is always in the queue.
++            // Without this pass, the passes after the upscale (for example, the outlines of hidden characters)
++            // use the jittered matrices.
++            if (!__instance.m_ActiveRenderPassQueue.Contains(__instance.m_CameraSetupAfterTaa)) {
+                 __instance.EnqueuePass(__instance.m_CameraSetupAfterTaa);
+             }
+ 
+             // Move highlighting pass to before upscale pass, preventing instability (and increasing quality).
+             if (__instance.m_ActiveRenderPassQueue.FirstOrDefault(x => x is HighlighterPass) is HighlighterPass highlighter) {
++                if (_movedHighlighter != highlighter) {
++                    _movedHighlighter = highlighter;
++                    _highlighterEvent = highlighter.RenderPassEvent;
++                }
+                 highlighter.RenderPassEvent = _upscalePass.RenderPassEvent - 1;
+             }
+-
+-            if (EnhancedGraphics.DebugSkipPostProcessing) {
+-                __instance.m_ActiveRenderPassQueue.RemoveAll(x => x is PostProcessPass);
+-            }
+-            
+-            if (EnhancedGraphics.FixParticleScale) {
+-                __instance.EnqueuePass(_screenParamsPass);
+-            }
++        } else if (_movedHighlighter != null && Util.IsMainCamera(renderingData.CameraData)) {
++            // The mod does not upscale now (for example, NGX stopped). The outline pass is one object for all
++            // cameras. Set its position in the queue back to the value of the game.
++            _movedHighlighter.RenderPassEvent = _highlighterEvent;
++            _movedHighlighter = null;
+         }
+     }
+ 
++    private static HighlighterPass _movedHighlighter;
++    private static RenderPassEvent _highlighterEvent;
++
+     [HarmonyPostfix]
+     [HarmonyPatch(typeof(RenderGraphResources), nameof(RenderGraphResources.ImportCameraData))]
+     private static void RenderGraphResources_ImportCameraData(RenderGraphResources __instance, ref CameraData cameraData) {
+@@ -80,8 +89,43 @@ public static class PatchCustomUpscalePass {
+         }
+     }
+ 
++    // The cloth mask uses the highlighter shader of the outlines. Returns null if the renderer has no outlines.
++    private static Shader FindClothMaskShader(WaaaghRenderer renderer) {
++        foreach (ScriptableRendererFeature feature in renderer.RendererFeatures) {
++            if (feature is HighlightingFeature highlighting && highlighting.Shaders != null) {
++                return highlighting.Shaders.HighlighterShader;
++            }
++        }
++
++        return null;
++    }
++
++    private static void EnsureMotionVectorPasses(WaaaghRenderer renderer) {
++        List<ScriptableRenderPass> queue = renderer.m_ActiveRenderPassQueue;
++        bool hasCamera = queue.Any(x => x is CameraMotionVectorsPass);
++        bool hasObject = queue.Any(x => x is ObjectMotionVectorsPass);
++        if (hasCamera && hasObject) {
++            return;
++        }
++
++        // Vanilla order (AfterRenderingSkybox): CopyDepthAfterOpaqueDistortion, CameraMV, ObjectMV, DepthPyramid, SSSR,
++        // DeferredReflections (restores _CameraDepthRT to the depth copy), Fog, ...
++        int insertAt = queue.FindIndex(x =>
++            x is DepthPyramidPass || x is StochasticScreenSpaceReflectionsPass || x is DeferredReflectionsPass || x is FogPass);
++        if (insertAt < 0) {
++            insertAt = queue.Count;
++        }
++
++        if (!hasCamera) {
++            queue.Insert(insertAt++, renderer.m_CameraMotionVectorsPass);
++        }
++
++        if (!hasObject) {
++            queue.Insert(insertAt, renderer.m_ObjectMotionVectorsPass);
++        }
++    }
++
+     private static UpscalePass _upscalePass;
+-    private static TransparentScreenParamsPass _screenParamsPass;
+ }
+ 
+ [HarmonyPatch]
+@@ -89,7 +133,9 @@ public static class PatchUpscaleResolution {
+     [HarmonyPostfix]
+     [HarmonyPatch(typeof(CameraData), nameof(CameraData.NonScaledCameraTargetViewportSize), MethodType.Getter)]
+     private static void CameraData__NonScaledCameraTargetViewportSize(in CameraData __instance, ref Vector2Int __result) {
+-        if (Util.CanUpscaleCamera(__instance)) {
++        // Change only the main camera, and only when the mod upscales. Other cameras and the game's own
++        // FSR keep the values of the game.
++        if (Util.CanApplyPipelineChanges(__instance)) {
+             Vector2 display = EnhancedGraphics.Preset.DisplayResolution;
+             __result = new((int)display.x, (int)display.y);
+         }
+@@ -98,7 +144,7 @@ public static class PatchUpscaleResolution {
+     [HarmonyPostfix]
+     [HarmonyPatch(typeof(CameraData), nameof(CameraData.ScaledCameraTargetViewportSize), MethodType.Getter)]
+     private static void CameraData__ScaledCameraTargetViewportSize(in CameraData __instance, ref Vector2Int __result) {
+-        if (Util.CanUpscaleCamera(__instance)) {
++        if (Util.CanApplyPipelineChanges(__instance)) {
+             Vector2 render = EnhancedGraphics.Preset.RenderResolution;
+             __result = new((int)render.x, (int)render.y);
+         }
+@@ -108,6 +154,15 @@ public static class PatchUpscaleResolution {
+     [HarmonyPatch(typeof(WaaaghPipeline), nameof(WaaaghPipeline.InitializeCameraData))]
+     // This is called in multiple places: primary one is RenderCameraStack, for only the first camera.
+     private static void WaaaghPipeline_InitializeCameraData(RenderGraph ___m_RenderGraph, ref CameraData cameraData) {
++        // Only the main camera uses this texture. Other base cameras (for example, the character preview in the
++        // inventory) must not change its size. If they do, the GPU memory is allocated again each frame.
++        // Make the texture in all frames of the main camera, also when the mod does not upscale. If the upscale
++        // starts while the game runs and the texture is not ready, the upscale pass uses a handle that is not valid.
++        // Then the render graph stops with an error, and the game crashes.
++        if (!Util.IsMainCamera(cameraData)) {
++            return;
++        }
++
+         TextureDesc desc = Util.CreateColorTargetDesc("CameraColorUpscaled", cameraData.CameraTargetDescriptor, cameraData.NonScaledCameraTargetViewportSize);
+         if (!EnhancedGraphics.CameraColorUpscaled.IsValid()) {
+             EnhancedGraphics.CameraColorUpscaled = ___m_RenderGraph.CreateSharedTexture(desc, explicitRelease: true);
+@@ -165,6 +220,14 @@ public static class PatchCameraColorBufferAccess {
+         _dispatchedUpscale = false;
+     }
+ 
++    // A camera that renders outside a camera stack starts a new upscale.
++    // Overlay cameras in a stack keep the flag: one stack has only one upscale.
++    [HarmonyPrefix]
++    [HarmonyPatch(typeof(WaaaghPipeline), nameof(WaaaghPipeline.RenderSingleCamera), [typeof(ScriptableRenderContext), typeof(Camera)])]
++    private static void WaaaghPipeline_RenderSingleCamera() {
++        _dispatchedUpscale = false;
++    }
++
+     private static bool _dispatchedUpscale;
+ }
+ 
+@@ -190,6 +253,58 @@ public static class PatchFullResolutionPostProcessing {
+         } : current;
+ }
+ 
++[HarmonyPatch]
++public static class PatchFullResolutionCustomPostProcessing {
++    // CustomPostProcessPass (warp corruption, insanity, warp impact and other effects) runs after the upscale.
++    // It makes a temporary texture with the size of CameraTargetDescriptor, which is the render resolution.
++    // But after the upscale, CameraColorBuffer has the display resolution. Thus each active effect made the frame
++    // smaller and then larger again, and the image was blurred. This patch gives the temporary texture the display size.
++    // The compiler makes a closure class for this method. The patch finds its field by name and type.
++    private static readonly System.Reflection.FieldInfo _descField = typeof(CustomPostProcessPass)
++        .GetNestedTypes(AccessTools.all)
++        .Where(t => t.Name.Contains("DisplayClass"))
++        .SelectMany(t => t.GetFields(AccessTools.all))
++        .FirstOrDefault(f => f.Name == "desc" && f.FieldType == typeof(TextureDesc));
++
++    [HarmonyTranspiler]
++    [HarmonyPatch(typeof(CustomPostProcessPass), nameof(CustomPostProcessPass.RecordRenderGraph))]
++    private static IEnumerable<CodeInstruction> CustomPostProcessPass_RecordRenderGraph(IEnumerable<CodeInstruction> instructions) {
++        int patched = 0;
++        foreach (CodeInstruction inst in instructions) {
++            if (_descField != null && inst.StoresField(_descField)) {
++                yield return new(OpCodes.Ldarg_1);
++                yield return new(OpCodes.Call, AccessTools.Method(typeof(PatchFullResolutionCustomPostProcessing), nameof(ModifyDesc)));
++                patched++;
++            }
++
++            yield return inst;
++        }
++
++        if (patched == 0) {
++            UnityEngine.Debug.LogWarning("[EnhancedGraphics] CustomPostProcessPass desc store not found; full-res custom post FX fix inactive");
++        }
++    }
++
++    private static TextureDesc ModifyDesc(TextureDesc current, in RenderingData renderingData) =>
++        Util.CanApplyPipelineChanges(renderingData.CameraData) ? current with {
++            width = renderingData.CameraData.NonScaledCameraTargetViewportSize.x,
++            height = renderingData.CameraData.NonScaledCameraTargetViewportSize.y
++        } : current;
++}
++
++[HarmonyPatch]
++public static class PatchMotionVectorHistory {
++    // A new camera buffer has LastFrameId == 0 and an empty previous view-projection matrix.
++    // Then the first motion vectors after a resize are incorrect. Use the current matrix as the previous matrix.
++    [HarmonyPostfix]
++    [HarmonyPatch(typeof(CameraMotionVectorsPass), nameof(CameraMotionVectorsPass.Setup))]
++    private static void CameraMotionVectorsPass_Setup(CameraMotionVectorsPassData data, ref RenderingData renderingData) {
++        if (Util.CanApplyPipelineChanges(renderingData.CameraData) && renderingData.CameraData.CameraBuffer.LastFrameId == 0) {
++            data.PrevVP = data.UnjitteredVP;
++        }
++    }
++}
++
+ [HarmonyPatch]
+ public static class PatchMipBias {
+     [HarmonyPostfix]
+@@ -197,7 +312,7 @@ public static class PatchMipBias {
+     public static void SetCameraShaderVariablesPass_Setup(SetCameraShaderVariablesPassData data, ref RenderingData renderingData) {
+         if (Util.CanApplyPipelineChanges(renderingData.CameraData)) {
+             float mipBiasBaseOffset = Mathf.Log((float)renderingData.CameraData.ScaledCameraTargetViewportSize.x / renderingData.CameraData.NonScaledCameraTargetViewportSize.x, 2);
+-            float mipBiasOffset = EnhancedGraphics.GlobalMipBiasOffset + (mipBiasBaseOffset >= 0 ? 0 : mipBiasBaseOffset - 1.0f + float.Epsilon);
++            float mipBiasOffset = mipBiasBaseOffset >= 0 ? 0 : mipBiasBaseOffset - 1.0f + float.Epsilon;
+             Vector2 mipBias = new(mipBiasOffset, Mathf.Pow(2.0f, mipBiasOffset));
+             data.GlobalMipBias = mipBias;
+             EnhancedGraphics.GlobalMipBias = mipBias;
+@@ -297,6 +412,11 @@ public static class PatchJitter {
+             Vector2 displayResolution = cameraData.NonScaledCameraTargetViewportSize;
+             Vector2Int renderResolution = cameraData.ScaledCameraTargetViewportSize;
+ 
++            // A minimized window can have the size 0x0. Do not divide by zero.
++            if (renderResolution.x < 1 || renderResolution.y < 1) {
++                return;
++            }
++
+             Jitter jitter = new(displayResolution, renderResolution, Time.frameCount);
+ 
+             buffer.m_Jitter = jitter.Offset;
+diff --git a/Mod/Game/Presets.cs b/Mod/Game/Presets.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..42dceea397118f42673091087adc0bfaa3ba9b57
+--- /dev/null
++++ b/Mod/Game/Presets.cs
+@@ -0,0 +1,118 @@
++﻿using HarmonyLib;
++using Kingmaker.Settings;
++using Kingmaker.Settings.Entities;
++using Kingmaker.Settings.Graphics;
++using Kingmaker.Settings.Interfaces;
++using System.Reflection;
++
++namespace EnhancedGraphics.Game;
++
++// A graphics quality preset of the game sets all graphics values, also the FSR rows and the frame rate rows.
++// For example, Ultra sets FSR mode to Off and vertical sync to Every frame. These rows select the upscaler and
++// the frame rate for the display. They are not a quality level. Thus:
++// - A preset keeps the current values of these rows.
++// - The game shows the name of the preset when only these rows are different from the preset.
++// - The mod keeps a copy of these rows in the settings file of the game. Each start, the game applies the saved
++//   preset before it loads the mods, thus the patches cannot stop it. When the settings are ready, the mod sets
++//   the rows from the copy again.
++[HarmonyPatch]
++internal static class Presets {
++    // The player selects a preset in the graphics menu.
++    [HarmonyPatch(typeof(GraphicsPresetsController), nameof(GraphicsPresetsController.SetTempValuesFromPreset))]
++    [HarmonyPrefix]
++    private static void SetTempValuesFromPreset(GraphicsSettings settings, ref GraphicsPreset preset) {
++        preset = WithDisplayValues(preset, settings);
++    }
++
++    // The game compares the values with the last preset. If they are different, it shows Custom.
++    [HarmonyPatch(typeof(GraphicsPresetsController.DefaultImplementation),
++        nameof(GraphicsPresetsController.DefaultImplementation.AreTempValuesMatchesPreset))]
++    [HarmonyPrefix]
++    private static void AreTempValuesMatchesPreset(GraphicsSettings ___m_Settings, ref GraphicsPreset preset) {
++        preset = WithDisplayValues(preset, ___m_Settings);
++    }
++
++    // Call each frame. When the settings of the game are ready, sets the rows from the copy one time.
++    public static void Update() {
++        if (_started || !SettingsRoot.Initialized || SettingsController.Instance.GeneralSettingsProvider == null) {
++            return;
++        }
++
++        _started = true;
++        GraphicsSettings settings = SettingsRoot.Graphics;
++        if (settings.GraphicsQuality.GetValue() != QualityPresetOption.Custom) {
++            ISettingsProvider provider = SettingsController.Instance.GeneralSettingsProvider;
++            bool changed = Restore(provider, settings.VSyncMode);
++            changed |= Restore(provider, settings.FrameRateLimitEnabled);
++            changed |= Restore(provider, settings.FrameRateLimit);
++            changed |= Restore(provider, settings.UpscalerMode);
++            changed |= Restore(provider, settings.FsrMode);
++            changed |= Restore(provider, settings.FsrSharpness);
++            if (changed) {
++                SettingsController.Instance.SaveAll();
++            }
++        }
++
++        StoreCopy();
++        SettingsController.Instance.OnConfirmedAllSettings += StoreCopy;
++    }
++
++    // Returns a copy of the preset with the current values of the FSR rows and the frame rate rows.
++    // Do not change the preset: the game keeps it in its list of presets.
++    private static GraphicsPreset WithDisplayValues(GraphicsPreset preset, GraphicsSettings settings) {
++        if (preset == null || settings == null) {
++            return preset;
++        }
++
++        GraphicsPreset copy = (GraphicsPreset)CloneMethod.Invoke(preset, null);
++        copy.VSyncMode = settings.VSyncMode.GetTempValue();
++        copy.FrameRateLimitEnabled = settings.FrameRateLimitEnabled.GetTempValue();
++        copy.FrameRateLimit = settings.FrameRateLimit.GetTempValue();
++        copy.UpscalerMode = settings.UpscalerMode.GetTempValue();
++        copy.FsrMode = settings.FsrMode.GetTempValue();
++        copy.FsrSharpness = settings.FsrSharpness.GetTempValue();
++        return copy;
++    }
++
++    // The game saves the settings after this event, thus the copy goes into the same file.
++    private static void StoreCopy() {
++        GraphicsSettings settings = SettingsRoot.Graphics;
++        ISettingsProvider provider = SettingsController.Instance.GeneralSettingsProvider;
++        if (settings == null || provider == null) {
++            return;
++        }
++
++        Store(provider, settings.VSyncMode);
++        Store(provider, settings.FrameRateLimitEnabled);
++        Store(provider, settings.FrameRateLimit);
++        Store(provider, settings.UpscalerMode);
++        Store(provider, settings.FsrMode);
++        Store(provider, settings.FsrSharpness);
++    }
++
++    private static void Store<T>(ISettingsProvider provider, SettingsEntity<T> setting) {
++        provider.SetValue(CopyKey(setting), setting.GetValue());
++    }
++
++    private static bool Restore<T>(ISettingsProvider provider, SettingsEntity<T> setting) {
++        string key = CopyKey(setting);
++        if (!provider.HasKey(key)) {
++            return false;
++        }
++
++        T value = provider.GetValue<T>(key);
++        if (Equals(value, setting.GetValue())) {
++            return false;
++        }
++
++        setting.SetValueAndConfirm(value);
++        return true;
++    }
++
++    // For example, "enhanced-graphics.settings.graphics.fsr-mode".
++    private static string CopyKey<T>(SettingsEntity<T> setting) => "enhanced-graphics." + setting.Key;
++
++    private static readonly MethodInfo CloneMethod = AccessTools.Method(typeof(object), "MemberwiseClone");
++
++    private static bool _started;
++}
+diff --git a/Mod/Game/Quit.cs b/Mod/Game/Quit.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2fc328add7a9d4df11f6117d23cce9b4f5e6e9f
+--- /dev/null
++++ b/Mod/Game/Quit.cs
+@@ -0,0 +1,57 @@
++﻿using HarmonyLib;
++using Kingmaker;
++using Kingmaker.EntitySystem.Persistence;
++using System;
++using System.Runtime.InteropServices;
++using UnityEngine;
++
++namespace EnhancedGraphics.Game;
++
++// The game crashes after its quit procedure, also without mods. Then Unity shows its crash window. The cause is
++// in the shutdown of Unity: Unity releases objects that the game did not release (for example compute buffers
++// and a culling group), and a call goes to memory that is not valid.
++// When the quit procedure of the game is complete, the game has saved its data, and no work remains. Thus stop
++// the process at that point, before the shutdown of Unity.
++[HarmonyPatch]
++internal static class Quit {
++    public static void Initialize() {
++        Application.quitting += OnQuitting;
++    }
++
++    // During a game, Runner.OnApplicationQuit runs the quit procedure of the game (Game.HandleQuit). It saves the
++    // game in Ironman mode, saves the preferences, and closes the logs and the area data.
++    [HarmonyPatch(typeof(Runner), "OnApplicationQuit")]
++    [HarmonyPostfix]
++    private static void OnRunnerQuit() {
++        Stop();
++    }
++
++    // In the main menu, there is no Runner and no quit procedure. Stop the process here. During a game, the
++    // patch above stops the process after the quit procedure of the game.
++    private static void OnQuitting() {
++        if (!Runner.IsActive) {
++            Stop();
++        }
++    }
++
++    private static void Stop() {
++        try {
++            // A save can be in progress if the player closes the window. The quit button of the game waits for
++            // the save, and this does the same.
++            SaveManager.WaitCommit();
++            PlayerPrefs.Save();
++        } catch (Exception e) {
++            UnityEngine.Debug.LogError($"[EnhancedGraphics] Quit: {e}");
++        }
++
++        UnityEngine.Debug.Log("[EnhancedGraphics] The quit procedure of the game is complete. Stop the process.");
++        TerminateProcess(GetCurrentProcess(), 0);
++    }
++
++    [DllImport("kernel32.dll")]
++    private static extern IntPtr GetCurrentProcess();
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
++}
+diff --git a/Mod/Main.cs b/Mod/Main.cs
+index a5c213ba451aadaa255aba8253f08b61843a0e64..ac771801985374de65722c5a117144a72e089aa2 100644
+--- a/Mod/Main.cs
++++ b/Mod/Main.cs
+@@ -1,8 +1,7 @@
+-﻿using EnhancedGraphics.Upscalers;
++﻿using EnhancedGraphics.Game;
++using EnhancedGraphics.Upscalers;
+ using HarmonyLib;
+-using Owlcat.Runtime.Visual.Waaagh;
+-using System;
+-using System.Collections.Generic;
++using Kingmaker.Settings;
+ using System.Diagnostics;
+ using System.Linq;
+ using System.Reflection;
+@@ -12,74 +11,65 @@ using UnityModManagerNet;
+ 
+ namespace EnhancedGraphics;
+ 
+-public class EGSettings : UnityModManager.ModSettings {
+-    public string SelectedUpscaler = "Vanilla";
+-
+-    public SerializableDictionary<string, string> SelectedPreset = [];
+-    public SerializableDictionary<string, UpscalePreset> CustomPreset = [];
+-
+-    public Vector2 MvecScaleToUpscale = -Vector2.one;
+-    public Vector2 JitterScale = Vector2.one;
+-    public Vector2 JitterScaleToUpscale = Vector2.one;
+-    public UpscaleFlags Flags = UpscaleFlags.HDR | UpscaleFlags.MVRenderRes | UpscaleFlags.DepthInverted;
+-    public float GlobalMipBiasOffset = 0.0f;
+-
+-    public bool DebugSkipPostProcessing = false;
+-    
+-    public bool FixParticleScale = true;
+-    
+-    public bool DebugOptions = false;
+-
+-    public override void Save(UnityModManager.ModEntry modEntry) {
+-        Save(this, modEntry);
+-    }
+-}
+-
+ #if DEBUG
+ [EnableReloading]
+ #endif
+ public static class EnhancedGraphics {
++    // These values describe the buffers of the game. They are not preferences.
++    public static readonly Vector2 MvecScaleToUpscale = -Vector2.one;
++    public static readonly Vector2 JitterScale = Vector2.one;
++    public static readonly Vector2 JitterScaleToUpscale = Vector2.one;
++    public const UpscaleFlags Flags = UpscaleFlags.HDR | UpscaleFlags.MVRenderRes | UpscaleFlags.DepthInverted;
++
+     public static TextureHandle CameraColorUpscaled {
+         get => _cameraColorUpscaled;
+         set => _cameraColorUpscaled = value;
+     }
+ 
+-    public static Vector2 GlobalMipBias {
+-        get => _globalMipBias;
+-        set => _globalMipBias = value;
+-    }
+-
+-    public static float GlobalMipBiasOffset => _settings.GlobalMipBiasOffset;
++    public static Vector2 GlobalMipBias { get; set; }
++
++    // The upscaler. It is null when the mod does not upscale: the graphics menu of the game selects FSR 1 or
++    // turns FSR off, or NGX did not start. Then the game uses its own renderer.
++    // The render pipeline reads this value many times in each frame. Decide one time in each frame, thus all the
++    // passes of a frame get the same value.
++    public static IUpscaler Upscaler {
++        get {
++            int frame = Time.frameCount;
++            if (_activeFrame != frame) {
++                _active = FsrSettings.Fsr31Selected && IsValidPreset(Preset);
++                _activeFrame = frame;
++            }
+ 
+-    public static IUpscaler Upscaler => _settings.SelectedUpscaler switch {
+-        nameof(DlssUpscaler) => _dlss,
+-        _ => null
+-    };
++            return _active && _dlss is { Failed: false } ? _dlss : null;
++        }
++    }
+ 
+-    public static UpscalePreset Preset => GetSelectedPreset(_settings.SelectedUpscaler);
+-    public static IEnumerable<UpscalePreset> Presets => (Upscaler?.AvailablePresets ?? [])
+-        .Append(_settings.CustomPreset.TryGetValue(_settings.SelectedUpscaler, out UpscalePreset customPreset) ? customPreset : GetCustomPreset(1));
++    // True if NGX did not start or stopped.
++    public static bool UpscalerFailed => _dlss is { Failed: true };
+ 
+-    public static Vector2 MvecScaleToUpscale => _settings.MvecScaleToUpscale;
+-    public static Vector2 JitterScale => Vector2.one;
+-    public static Vector2 JitterScaleToUpscale => _settings.JitterScaleToUpscale;
++    // The preset for the FSR mode of the game. Find it one time in each frame.
++    public static UpscalePreset Preset {
++        get {
++            int frame = Time.frameCount;
++            if (_presetFrame != frame) {
++                _preset = GetSelectedPreset();
++                _presetFrame = frame;
++            }
+ 
+-    public static bool DebugSkipPostProcessing => _settings.DebugSkipPostProcessing;
+-    
+-    public static bool FixParticleScale => _settings.FixParticleScale;
++            return _preset;
++        }
++    }
+ 
+     public static bool Load(UnityModManager.ModEntry modEntry) {
+         NativeInterop.Initialize(modEntry.Path);
+         Application.onBeforeRender += OnFrame;
+-        
+-        _settings = EGSettings.Load<EGSettings>(modEntry);
++        Quit.Initialize();
+ 
+ #if DEBUG
+         modEntry.OnUnload = OnUnload;
+ #endif
+ 
+         modEntry.OnGUI = OnGUI;
+-        modEntry.OnSaveGUI = OnSaveGUI;
+         modEntry.OnUpdate = OnUpdate;
+         modEntry.OnLateUpdate = OnLateUpdate;
+ 
+@@ -95,189 +85,64 @@ public static class EnhancedGraphics {
+         NativeInterop.DebugPrint($"{str}\n");
+     }
+ 
++    // The mod has no settings. The graphics menu of the game selects the upscaler. This window shows the status.
+     private static void OnGUI(UnityModManager.ModEntry modEntry) {
+         GUILayout.BeginVertical();
++        GUILayout.Label(GetStatus());
++        GUILayout.EndVertical();
++    }
+ 
+-        GUILayout.BeginHorizontal();
+-        GUILayout.Label("Upscaler Type");
+-        List<string> upscalerTypeOptions = ["Vanilla", nameof(DlssUpscaler)];
+-        int currentUpscalerIdx = upscalerTypeOptions.IndexOf(_settings.SelectedUpscaler);
+-        int upscalerIdx = GUILayout.SelectionGrid(currentUpscalerIdx, [.. upscalerTypeOptions], 1);
+-        _settings.SelectedUpscaler = upscalerTypeOptions[upscalerIdx];
+-        GUILayout.EndHorizontal();
+-
+-        if (Upscaler != null) {
+-            GUILayout.BeginHorizontal();
+-            GUILayout.Label("Upscaler Preset");
+-            List<string> upscalerPresetOptions = [.. Presets.Select(p => p.Name)];
+-            List<string> upscalerPresetLabels = [.. Presets.Select(p =>
+-                $"{p.Name.Replace("NVSDK_NGX_PerfQuality_Value_", "")} " +
+-                $"{p.RenderResolution.x}x{p.RenderResolution.y} " +
+-                $"({Math.Round(p.Ratio, 3):f3})")
+-            ];
+-            int currentPresetIdx = upscalerPresetOptions.IndexOf(Preset.Name);
+-            int presetIdx = GUILayout.SelectionGrid(currentPresetIdx, [.. upscalerPresetLabels], 1);
+-            _settings.SelectedPreset[_settings.SelectedUpscaler] = upscalerPresetOptions[presetIdx];
+-            GUILayout.EndHorizontal();
+-
+-            GUILayout.BeginHorizontal();
+-
+-            GUILayout.BeginVertical();
+-            GUILayout.Label("Width");
+-            string newWidthAsString = GUILayout.TextField(GUILayout.TextField(((int)Preset.RenderResolution.x).ToString()));
+-            GUILayout.EndVertical();
+-
+-            if (!int.TryParse(newWidthAsString, out int newWidth)) {
+-                newWidth = (int)Preset.RenderResolution.x;
+-            }
+-
+-            newWidth = Math.Max(Math.Min(newWidth, Screen.width), (int)(Screen.width * WaaaghPipeline.MinRenderScale));
+-
+-            GUILayout.BeginVertical();
+-            GUILayout.Label("Height");
+-            string newHeightAsString = GUILayout.TextField(GUILayout.TextField(((int)Preset.RenderResolution.y).ToString()));
+-            GUILayout.EndVertical();
+-
+-
+-            if (!int.TryParse(newHeightAsString, out int newHeight)) {
+-                newHeight = (int)Preset.RenderResolution.y;
+-            }
+-
+-            newHeight = Math.Max(Math.Min(newHeight, Screen.height), (int)(Screen.height * WaaaghPipeline.MinRenderScale));
+-
+-            GUILayout.BeginVertical();
+-            GUILayout.Label("Ratio");
+-            string newRatioAsString = GUILayout.TextField(GUILayout.TextField(Preset.Ratio.ToString()));
+-            GUILayout.EndVertical();
+-
+-            GUILayout.EndHorizontal();
+-
+-            if (!float.TryParse(newRatioAsString, out float newRatio)) {
+-                newRatio = Preset.Ratio;
+-            }
+-
+-            newRatio = Mathf.Clamp(newRatio, WaaaghPipeline.MinRenderScale, 1.0f);
+-
+-            GUILayout.BeginHorizontal();
+-            float newRatioSlider = GUILayout.HorizontalSlider(Preset.Ratio, WaaaghPipeline.MinRenderScale, 1.0f);
+-            GUILayout.EndHorizontal();
+-
+-            UpscalePreset preset = Preset;
++    private static string GetStatus() {
++        if (UpscalerFailed) {
++            return "FSR 3.1 is not available: NGX did not start or stopped. The game uses its own FSR 1. " +
++                "On AMD and Intel GPUs, make sure that the game folder has nvngx.dll and the OptiScaler files. " +
++                "Then start the game again. For details, read EnhancedGraphics_Native.log in the mod folder.";
++        }
+ 
+-            if (preset.RenderResolution.x != newWidth) {
+-                float aspect = preset.RenderResolution.x / preset.RenderResolution.y;
+-                preset = GetCustomPreset(newWidth, (int)(newWidth / aspect));
+-            } else if (preset.RenderResolution.y != newHeight) {
+-                float aspect = preset.RenderResolution.x / preset.RenderResolution.y;
+-                preset = GetCustomPreset((int)(newHeight * aspect), newHeight);
+-            } else if (!Mathf.Approximately(preset.Ratio, newRatio)) {
+-                preset = GetCustomPreset(newRatio);
+-            } else if (!Mathf.Approximately(preset.Ratio, newRatioSlider)) {
+-                preset = GetCustomPreset(newRatioSlider);
+-            }
++        if (!SettingsRoot.Initialized) {
++            return "The settings of the game are not ready.";
++        }
+ 
+-            if (preset.Name == "Custom") {
+-                _settings.CustomPreset[_settings.SelectedUpscaler] = preset;
+-                _settings.SelectedPreset[_settings.SelectedUpscaler] = preset.Name;
+-            }
+-            
+-            GUILayout.BeginHorizontal();
+-            _settings.FixParticleScale = GUILayout.Toggle(_settings.FixParticleScale, "Fix particle scale (experimental)");
+-            GUILayout.EndHorizontal();
+-            
+-            GUILayout.BeginHorizontal();
+-            _settings.DebugOptions = GUILayout.Toggle(_settings.DebugOptions, "Enable Debug Options");
+-            GUILayout.EndHorizontal();
+-
+-            if (_settings.DebugOptions) {
+-                GUILayout.BeginHorizontal();
+-                GUILayout.Label("Mvec Scale To Upscale");
+-                GUILayout.Label($"X: {_settings.MvecScaleToUpscale.x:F2}");
+-                _settings.MvecScaleToUpscale.x = GUILayout.HorizontalSlider(_settings.MvecScaleToUpscale.x, -5.0f, 5.0f);
+-                GUILayout.Label($"Y: {_settings.MvecScaleToUpscale.y:F2}");
+-                _settings.MvecScaleToUpscale.y = GUILayout.HorizontalSlider(_settings.MvecScaleToUpscale.y, -5.0f, 5.0f);
+-                if (GUILayout.Button("Reset")) {
+-                    _settings.MvecScaleToUpscale = -Vector2.one;
+-                }
+-                GUILayout.EndHorizontal();
+-
+-                /*
+-                GUILayout.BeginHorizontal();
+-                GUILayout.Label("Jitter Scale");
+-                GUILayout.Label($"X: {_settings.JitterScale.x:F2}");
+-                _settings.JitterScale.x = GUILayout.HorizontalSlider(_settings.JitterScale.x, -5.0f, 5.0f);
+-                GUILayout.Label($"Y: {_settings.JitterScale.y:F2}");
+-                _settings.JitterScale.y = GUILayout.HorizontalSlider(_settings.JitterScale.y, -5.0f, 5.0f);
+-                if (GUILayout.Button("Reset")) {
+-                    _settings.JitterScale = Vector2.one * 2;
+-                }
+-                GUILayout.EndHorizontal();
+-                */
+-
+-                GUILayout.BeginHorizontal();
+-                GUILayout.Label("Jitter Scale To Upscale");
+-                GUILayout.Label($"X: {_settings.JitterScaleToUpscale.x:F2}");
+-                _settings.JitterScaleToUpscale.x = GUILayout.HorizontalSlider(_settings.JitterScaleToUpscale.x, -5.0f, 5.0f);
+-                GUILayout.Label($"Y: {_settings.JitterScaleToUpscale.y:F2}");
+-                _settings.JitterScaleToUpscale.y = GUILayout.HorizontalSlider(_settings.JitterScaleToUpscale.y, -5.0f, 5.0f);
+-                if (GUILayout.Button("Reset")) {
+-                    _settings.JitterScaleToUpscale = Vector2.one;
+-                }
+-                GUILayout.EndHorizontal();
+-
+-                GUILayout.BeginHorizontal();
+-                GUILayout.Label("Flags");
+-                List<string> flagOptions = [.. Enum.GetNames(typeof(UpscaleFlags))];
+-
+-                foreach (string flag in Enum.GetNames(typeof(UpscaleFlags)).Skip(1)) {
+-                    UpscaleFlags flagValue = (UpscaleFlags)Enum.Parse(typeof(UpscaleFlags), flag);
+-                    bool flagEnabled = _settings.Flags.HasFlag(flagValue);
+-                    bool newFlagEnabled = GUILayout.Toggle(flagEnabled, flag);
+-                    if (newFlagEnabled != flagEnabled) {
+-                        if (newFlagEnabled) {
+-                            _settings.Flags |= flagValue;
+-                        } else {
+-                            _settings.Flags &= ~flagValue;
+-                        }
+-                    }
+-                }
+-
+-                GUILayout.EndHorizontal();
+-
+-                GUILayout.BeginHorizontal();
+-                GUILayout.Label($"Global Mip Bias Offset: {_settings.GlobalMipBiasOffset:F2} (resolved: {GlobalMipBias.x:F2})");
+-                _settings.GlobalMipBiasOffset = GUILayout.HorizontalSlider(_settings.GlobalMipBiasOffset, -5.0f, 5.0f);
+-                if (GUILayout.Button("Reset")) {
+-                    _settings.GlobalMipBiasOffset = 0;
+-                }
+-                GUILayout.EndHorizontal();
+-            }
++        if (FsrSettings.Mode == FsrMode.Off) {
++            return "FSR is off. The game renders at the display resolution. " +
++                "To use FSR 3.1, select an FSR mode in the graphics settings of the game.";
+         }
+ 
+-        if (_settings.DebugOptions) {
+-            GUILayout.BeginHorizontal();
+-            GUILayout.Label("Debug Skip Post Processing");
+-            _settings.DebugSkipPostProcessing = GUILayout.Toggle(_settings.DebugSkipPostProcessing, "");
+-            GUILayout.EndHorizontal();
++        if (!FsrSettings.Fsr31Selected) {
++            return "FSR 1 is selected. To use FSR 3.1, set \"FSR version\" to FSR 3.1 in the graphics settings of the game.";
+         }
+ 
+-        GUILayout.EndVertical();
+-    }
++        UpscalePreset preset = Preset;
++        if (!IsValidPreset(preset)) {
++            return "FSR 3.1 has no preset for this FSR mode and display resolution. The game uses its own FSR 1.";
++        }
+ 
+-    private static void OnSaveGUI(UnityModManager.ModEntry modEntry) {
+-        _settings.Save(modEntry);
++        return $"FSR 3.1 {preset.Name}: {preset.RenderResolution.x}x{preset.RenderResolution.y} to " +
++            $"{preset.DisplayResolution.x}x{preset.DisplayResolution.y}. " +
++            "To change it, use \"FSR mode\" in the graphics settings of the game.";
+     }
+ 
+     private static void OnUpdate(UnityModManager.ModEntry modEntry, float dt) {
++        Presets.Update();
++
+         if (Upscaler == null) {
++            // The mod stopped the upscale (FSR 1 or Off in the game menu, or NGX stopped). Set the render scale
++            // of the game again. If the settings of the game are not ready yet, try again in the next frame.
+             if (_upscalerLastFrame != null) {
+-                Util.GraphicsSettings.ApplyGraphicsSettings();
++                _restoreGameSettings = true;
++            }
++
++            if (_restoreGameSettings && Util.GraphicsSettings is { } graphicsSettings) {
++                graphicsSettings.ApplyGraphicsSettings();
++                _restoreGameSettings = false;
+             }
+ 
+             return;
+         }
+ 
+-        Upscaler.SetPreset(Preset, _settings.Flags);
++        _restoreGameSettings = false;
++
++        Upscaler.SetPreset(Preset, Flags);
+ 
+         if (Util.RenderSettings != null) {
+             Util.RenderSettings.RenderScale = Preset.Ratio;
+@@ -290,35 +155,41 @@ public static class EnhancedGraphics {
+ 
+ #if DEBUG
+     public static bool OnUnload(UnityModManager.ModEntry modEntry) {
++        Application.onBeforeRender -= OnFrame;
+         _harmony.UnpatchAll(modEntry.Info.Id);
+         return true;
+     }
+ #endif
+ 
+-    private static EGSettings _settings;
+     private static DlssUpscaler _dlss;
+     private static Harmony _harmony;
+     private static IUpscaler _upscalerLastFrame;
+-    private static Vector2 _globalMipBias;
++    private static bool _restoreGameSettings;
++    private static bool _active;
++    private static int _activeFrame = -1;
++    private static UpscalePreset _preset;
++    private static int _presetFrame = -1;
+ 
+     [SaveOnReload]
+     private static TextureHandle _cameraColorUpscaled;
+ 
+-    private static UpscalePreset GetSelectedPreset(string upscaler) {
+-        if (upscaler != null) {
+-            UpscalePreset preset = default;
+-            if (_settings.SelectedPreset.TryGetValue(upscaler, out string presetName)) {
+-                preset = Presets.FirstOrDefault(p => p.Name == presetName);
+-            }
+-
+-            if (!IsValidPreset(preset)) {
+-                preset = Presets.FirstOrDefault(IsValidPreset);
+-            }
++    // The NGX preset for each FSR mode of the game. The render scales of the two are almost the same
++    // (for example, 0.59 and 0.588 for Balanced). The names are the names from DlssUpscaler.
++    private static string GetPresetName(FsrMode mode) => mode switch {
++        FsrMode.Performance => "Performance",
++        FsrMode.Balanced => "Balanced",
++        FsrMode.Quality => "Quality",
++        FsrMode.UltraQuality => "Ultra Quality",
++        _ => null,
++    };
+ 
+-            return preset == default ? GetVanillaPreset() : preset;
++    private static UpscalePreset GetSelectedPreset() {
++        string name = GetPresetName(FsrSettings.Mode);
++        if (name == null || _dlss == null) {
++            return default;
+         }
+ 
+-        return GetVanillaPreset();
++        return _dlss.AvailablePresets.FirstOrDefault(p => p.Name == name);
+     }
+ 
+     private static bool IsValidPreset(UpscalePreset preset) {
+@@ -328,27 +199,6 @@ public static class EnhancedGraphics {
+             !float.IsNaN(preset.Ratio) && !float.IsInfinity(preset.Ratio);
+     }
+ 
+-    private static UpscalePreset GetVanillaPreset() => new("Vanilla", 0, new(Screen.width, Screen.height), new(Screen.width, Screen.height));
+-
+-    private static UpscalePreset GetCustomPreset(float ratio) {
+-        Vector2 exactMatch = new(Screen.width * ratio, Screen.height * ratio);
+-        Vector2 roundedDown = new(Mathf.Floor(Screen.width * ratio), Mathf.Floor(Screen.height * ratio));
+-        Vector2 roundedUp = new(Mathf.Ceil(Screen.width * ratio), Mathf.Ceil(Screen.height * ratio));
+-        Vector2[] resolutions = [roundedDown, new(roundedDown.x, roundedUp.y), new(roundedUp.x, roundedDown.y), roundedUp];
+-
+-        Vector2 displayResolution = new(Screen.width, Screen.height);
+-        Vector2 renderResolution = resolutions.OrderBy(r => Mathf.Abs(r.x / r.y - Screen.width / (float)Screen.height)).First();
+-
+-        return new("Custom", 0, renderResolution, displayResolution);
+-    }
+-
+-    private static UpscalePreset GetCustomPreset(float width, float height) {
+-        Vector2 displayResolution = new(Screen.width, Screen.height);
+-        Vector2 renderResolution = new(width, height);
+-
+-        return new("Custom", 0, renderResolution, displayResolution);
+-    }
+-    
+     private static void OnFrame() {
+         NativeInterop.NotifyRenderEvent(NativeInterop.Events.FRAME_START);
+     }
+diff --git a/Mod/SerializableDictionary.cs b/Mod/SerializableDictionary.cs
+deleted file mode 100644
+index abe8b09971087e640687e0c14363cde905bbd219..0000000000000000000000000000000000000000
+--- a/Mod/SerializableDictionary.cs
++++ /dev/null
+@@ -1,73 +0,0 @@
+-﻿using System.Collections.Generic;
+-using System.Xml.Serialization;
+-
+-namespace EnhancedGraphics;
+-
+-// xml can't serialize dictionaries (lol) (lmao, even)
+-// see https://stackoverflow.com/questions/495647/serialize-class-containing-dictionary-member
+-
+-[XmlRoot("dictionary")]
+-public class SerializableDictionary<TKey, TValue>
+-    : Dictionary<TKey, TValue>, IXmlSerializable {
+-    public SerializableDictionary() { }
+-    public SerializableDictionary(IDictionary<TKey, TValue> dictionary) : base(dictionary) { }
+-    public SerializableDictionary(IDictionary<TKey, TValue> dictionary, IEqualityComparer<TKey> comparer) : base(dictionary, comparer) { }
+-    public SerializableDictionary(IEqualityComparer<TKey> comparer) : base(comparer) { }
+-    public SerializableDictionary(int capacity) : base(capacity) { }
+-    public SerializableDictionary(int capacity, IEqualityComparer<TKey> comparer) : base(capacity, comparer) { }
+-
+-    public System.Xml.Schema.XmlSchema GetSchema() {
+-        return null;
+-    }
+-
+-    public void ReadXml(System.Xml.XmlReader reader) {
+-        XmlSerializer keySerializer = new(typeof(TKey));
+-        XmlSerializer valueSerializer = new(typeof(TValue));
+-
+-        bool wasEmpty = reader.IsEmptyElement;
+-        reader.Read();
+-
+-        if (wasEmpty) {
+-            return;
+-        }
+-
+-        while (reader.NodeType != System.Xml.XmlNodeType.EndElement) {
+-            reader.ReadStartElement("item");
+-
+-            reader.ReadStartElement("key");
+-            TKey key = (TKey)keySerializer.Deserialize(reader);
+-            reader.ReadEndElement();
+-
+-            reader.ReadStartElement("value");
+-            TValue value = (TValue)valueSerializer.Deserialize(reader);
+-            reader.ReadEndElement();
+-
+-            Add(key, value);
+-
+-            reader.ReadEndElement();
+-            reader.MoveToContent();
+-        }
+-
+-        reader.ReadEndElement();
+-    }
+-
+-    public void WriteXml(System.Xml.XmlWriter writer) {
+-        XmlSerializer keySerializer = new(typeof(TKey));
+-        XmlSerializer valueSerializer = new(typeof(TValue));
+-
+-        foreach (TKey key in Keys) {
+-            writer.WriteStartElement("item");
+-
+-            writer.WriteStartElement("key");
+-            keySerializer.Serialize(writer, key);
+-            writer.WriteEndElement();
+-
+-            writer.WriteStartElement("value");
+-            TValue value = this[key];
+-            valueSerializer.Serialize(writer, value);
+-            writer.WriteEndElement();
+-
+-            writer.WriteEndElement();
+-        }
+-    }
+-}
+diff --git a/Mod/Upscalers/DLSS.cs b/Mod/Upscalers/DLSS.cs
+index 9df489016f25cb04e15638e7d8afc4fd16f420bb..c7f4264ad7a836b23b65745159a937d328a7589e 100644
+--- a/Mod/Upscalers/DLSS.cs
++++ b/Mod/Upscalers/DLSS.cs
+@@ -3,13 +3,13 @@ using System.Collections.Generic;
+ using System.Linq;
+ using System.Runtime.InteropServices;
+ using UnityEngine;
++using UnityEngine.Rendering;
+ 
+ namespace EnhancedGraphics.Upscalers;
+ 
+ public class DlssUpscaler : IUpscaler {
+     private bool _settingsDirty = false;
+     private bool _regeneratePresets = false;
+-    private bool _modeIsCustom = false;
+ 
+     private QualityMode _mode;
+     private EvaluationFlags _evalFlags;
+@@ -46,7 +46,6 @@ public class DlssUpscaler : IUpscaler {
+     }
+ 
+     public unsafe bool SetPreset(UpscalePreset preset, UpscaleFlags flags) {
+-        _modeIsCustom = preset.Name == "Custom";
+         Mode = new() {
+             Preset = (DlssPreset)preset.Preset,
+             InputWidth = (uint)preset.RenderResolution.x,
+@@ -55,77 +54,121 @@ public class DlssUpscaler : IUpscaler {
+             FinalHeight = (uint)preset.DisplayResolution.y
+         };
+ 
++        // Calculate the flags again from zero for each preset. Do not add them to the old value.
++        EvaluationFlags newFlags = EvaluationFlags.None;
++
+         if (flags.HasFlag(UpscaleFlags.HDR)) {
+-            _evalFlags |= EvaluationFlags.IsHDR;
++            newFlags |= EvaluationFlags.IsHDR;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.MVRenderRes)) {
+-            _evalFlags |= EvaluationFlags.MVRenderRes;
++            newFlags |= EvaluationFlags.MVRenderRes;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.MVJitter)) {
+-            _evalFlags |= EvaluationFlags.MVJittered;
++            newFlags |= EvaluationFlags.MVJittered;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.DepthInverted)) {
+-            _evalFlags |= EvaluationFlags.DepthInverted;
++            newFlags |= EvaluationFlags.DepthInverted;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.AutoExposure)) {
+-            _evalFlags |= EvaluationFlags.AutoExposure;
++            newFlags |= EvaluationFlags.AutoExposure;
+         }
+ 
+         if (flags.HasFlag(UpscaleFlags.AlphaUpscaling)) {
+-            _evalFlags |= EvaluationFlags.AlphaUpscaling;
++            newFlags |= EvaluationFlags.AlphaUpscaling;
++        }
++
++        if (newFlags != _evalFlags) {
++            EvalFlags = newFlags;
+         }
+ 
+         return true;
+     }
+ 
+-    public unsafe bool Evaluate(IntPtr colorIn, IntPtr colorOut, float sharpness, UpscaleOptionalParams param) {
++    public unsafe bool Evaluate(CommandBuffer cmd, IntPtr colorIn, IntPtr colorOut, float sharpness, UpscaleOptionalParams param) {
++        if (Failed) {
++            return false;
++        }
++
++        if (!_initialized) {
++            QualityMode mode = Mode;
++            NativeStatus status = (NativeStatus)DLSS_Initialize(param.Mvec, in mode, _evalFlags);
++            if (status == NativeStatus.Failed) {
++                SetFailed();
++                return false;
++            }
++
++            if (status != NativeStatus.Ready) {
++                return false;
++            }
++
++            _initialized = true;
++            OnInitialized();
++        } else if ((NativeStatus)DLSS_GetStatus() == NativeStatus.Failed) {
++            // The render thread could not make the DLSS feature.
++            SetFailed();
++            return false;
++        }
++
++        if (_settingsDirty) {
++            QualityMode mode = Mode;
++            SetQualityModeNative(in mode, _evalFlags);
++            _settingsDirty = false;
++        }
++
+         EvaluationParams evalParams = new() {
+             DepthIn = param.Depth,
+             MvecIn = param.Mvec,
++            BiasMaskIn = param.BiasMask,
+             JitterX = param.Jitter.x,
+             JitterY = param.Jitter.y,
+             MVecScaleX = param.MvecScale.x,
+             MVecScaleY = param.MvecScale.y,
++            Reset = param.Reset ? 1 : 0,
+         };
+ 
+-        bool firstInit = DLSS_Initialize(param.Mvec, Mode, _evalFlags);
+-        if (firstInit) {
+-            Vector2 displayResolution = new(Screen.width, Screen.height);
+-            
+-            _regeneratePresets = true;
+-            UpscalePreset[] presets = GetAvailablePresets(displayResolution);
+-            
+-            _settingsDirty = false;
+-
+-            if (!_modeIsCustom) {
+-                foreach (UpscalePreset preset in presets) {
+-                    if (preset.Preset == (int)Mode.Preset) {
+-                        Mode = new() {
+-                            Preset = (DlssPreset)preset.Preset,
+-                            InputWidth = (uint)preset.RenderResolution.x,
+-                            InputHeight = (uint)preset.RenderResolution.y,
+-                            FinalWidth = (uint)preset.DisplayResolution.x,
+-                            FinalHeight = (uint)preset.DisplayResolution.y
+-                        };
+-                    }
+-                }
+-            }
++        ulong sequence = EvaluateNative(colorIn, colorOut, sharpness, in evalParams);
++        if (sequence == 0) {
++            return false;
+         }
+ 
+-        if (_settingsDirty && !firstInit) {
+-            SetQualityModeNative(Mode, _evalFlags);
+-            _settingsDirty = false;
++        // The render thread runs the evaluation with this number when it gets to this event.
++        cmd.IssuePluginEventAndData(NativeInterop.GetUnityEventFunc(), (int)NativeInterop.Events.RENDER, new IntPtr((long)sequence));
++        return true;
++    }
++
++    // NGX can give other render resolutions than the default values. Make the presets again with the NGX values.
++    private void OnInitialized() {
++        Vector2 displayResolution = new(Screen.width, Screen.height);
++
++        _regeneratePresets = true;
++        UpscalePreset[] presets = GetAvailablePresets(displayResolution);
++
++        foreach (UpscalePreset preset in presets) {
++            if (preset.Preset == (int)Mode.Preset) {
++                Mode = new() {
++                    Preset = (DlssPreset)preset.Preset,
++                    InputWidth = (uint)preset.RenderResolution.x,
++                    InputHeight = (uint)preset.RenderResolution.y,
++                    FinalWidth = (uint)preset.DisplayResolution.x,
++                    FinalHeight = (uint)preset.DisplayResolution.y
++                };
++            }
+         }
+-        
+-        EvaluateNative(colorIn, colorOut, sharpness, in evalParams);
++    }
+ 
+-        return true;
++    private void SetFailed() {
++        Failed = true;
++        UnityEngine.Debug.LogError("[EnhancedGraphics] NGX did not start or stopped. The mod uses the renderer of the game. " +
++            "For details, read EnhancedGraphics_Native.log in the mod folder.");
+     }
+ 
++    public bool Failed { get; private set; }
++    private bool _initialized;
++
+     private UpscalePreset[] _availablePresets;
+     private Vector2 _availablePresetsResolution;
+ 
+@@ -170,14 +213,24 @@ public class DlssUpscaler : IUpscaler {
+         AlphaUpscaling = 1 << 7,
+     };
+ 
++    // The values of DLSS_Initialize and DLSS_GetStatus.
++    private enum NativeStatus {
++        NotInitialized = 0,
++        Ready = 1,
++        Failed = -1,
++    }
++
++    // The same layout as DLSS::EvaluationParams in the native DLL.
+     [StructLayout(LayoutKind.Sequential)]
+     private struct EvaluationParams {
+         public IntPtr DepthIn;
+         public IntPtr MvecIn;
++        public IntPtr BiasMaskIn;
+         public float JitterX;
+         public float JitterY;
+         public float MVecScaleX;
+         public float MVecScaleY;
++        public int Reset;
+     };
+ 
+     private enum DlssPreset {
+@@ -210,14 +263,17 @@ public class DlssUpscaler : IUpscaler {
+     };
+     
+     [DllImport("EnhancedGraphics_Native.dll", EntryPoint = "DLSS_Initialize")]
+-    private static unsafe extern bool DLSS_Initialize(IntPtr texPtr, QualityMode qualityMode, EvaluationFlags flags);
++    private static extern int DLSS_Initialize(IntPtr texPtr, in QualityMode qualityMode, EvaluationFlags flags);
++
++    [DllImport("EnhancedGraphics_Native.dll", EntryPoint = "DLSS_GetStatus")]
++    private static extern int DLSS_GetStatus();
+ 
+     [DllImport("EnhancedGraphics_Native.dll", EntryPoint = "DLSS_GetQualityModes")]
+     private static unsafe extern int GetQualityModesNative(uint finalWidth, uint finalHeight, QualityMode* outQualityModes);
+ 
+     [DllImport("EnhancedGraphics_Native.dll", EntryPoint = "DLSS_SetQualityMode")]
+-    private static unsafe extern void SetQualityModeNative(QualityMode qualityMode, EvaluationFlags flags);
++    private static extern void SetQualityModeNative(in QualityMode qualityMode, EvaluationFlags flags);
+     
+     [DllImport("EnhancedGraphics_Native.dll", EntryPoint = "DLSS_Evaluate")]
+-    private static unsafe extern void EvaluateNative(IntPtr colorIn, IntPtr colorOut, float sharpness, in EvaluationParams param);
++    private static extern ulong EvaluateNative(IntPtr colorIn, IntPtr colorOut, float sharpness, in EvaluationParams param);
+ }
+diff --git a/Mod/Upscalers/IUpscaler.cs b/Mod/Upscalers/IUpscaler.cs
+index a862535c98195844b09716879cfb288e13388b7a..a74e13f03dccb8751d2086f548d50b866938d6a9 100644
+--- a/Mod/Upscalers/IUpscaler.cs
++++ b/Mod/Upscalers/IUpscaler.cs
+@@ -1,5 +1,6 @@
+ ﻿using System;
+ using UnityEngine;
++using UnityEngine.Rendering;
+ 
+ namespace EnhancedGraphics.Upscalers;
+ 
+@@ -25,12 +26,14 @@ public record struct UpscalePreset(string Name, int Preset, Vector2 RenderResolu
+     public readonly float Ratio => Mathf.Max(RenderResolution.x / DisplayResolution.x, RenderResolution.y / DisplayResolution.y);
+ }
+ 
+-public record struct UpscaleOptionalParams(IntPtr Depth, IntPtr Mvec, Vector2 Jitter, Vector2 MvecScale, bool Reset);
++// BiasMask is optional (IntPtr.Zero if not used). Reset tells the upscaler not to use the history of the previous frames.
++public record struct UpscaleOptionalParams(IntPtr Depth, IntPtr Mvec, IntPtr BiasMask, Vector2 Jitter, Vector2 MvecScale, bool Reset);
+ 
+ public interface IUpscaler {
+     UpscalePreset[] AvailablePresets {
+         get;
+     }
+     bool SetPreset(UpscalePreset preset, UpscaleFlags flags);
+-    bool Evaluate(IntPtr colorIn, IntPtr colorOut, float sharpness, UpscaleOptionalParams param);
++    // Records the upscale into cmd. Returns false if the upscaler cannot run. Then the caller must write the output.
++    bool Evaluate(CommandBuffer cmd, IntPtr colorIn, IntPtr colorOut, float sharpness, UpscaleOptionalParams param);
+ }
+diff --git a/Mod/Util.cs b/Mod/Util.cs
+index 44fa084d6854cb6026a34c8cfacd3941c0484a9b..1bda0af0b44d1e60874af4567c3ece8a85a571a2 100644
+--- a/Mod/Util.cs
++++ b/Mod/Util.cs
+@@ -40,8 +40,12 @@ public static class Util {
+         data.CameraRenderTargetBufferType == CameraRenderTargetType.Scaled &&
+         data.UpscalingFilter == ImageUpscalingFilter.FSR;
+ 
++    public static bool IsMainCamera(CameraData data) =>
++        CameraStackManager.Instance is { } stack &&
++        stack.GetCamera(CameraStackManager.CameraStackType.Main) == data.Camera;
++
+     public static bool CanApplyPipelineChanges(CameraData data) =>
+         CanUpscaleCamera(data) &&
+         EnhancedGraphics.Upscaler != null &&
+-        CameraStackManager.Instance.GetCamera(CameraStackManager.CameraStackType.Main) == data.Camera;
++        IsMainCamera(data);
+ }
+diff --git a/Native/EnhancedGraphics_Native.vcxproj b/Native/EnhancedGraphics_Native.vcxproj
+index 226317a8f43f23ad2a6f7a9a991f7125e09ce705..1b2cc958f689e9da1852fe5d138c7e24417e76dd 100644
+--- a/Native/EnhancedGraphics_Native.vcxproj
++++ b/Native/EnhancedGraphics_Native.vcxproj
+@@ -26,7 +26,11 @@
+     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+     <ProjectName>EnhancedGraphics_Native</ProjectName>
+   </PropertyGroup>
+-  <Import Project="$(MSBuildProjectDirectory)\..\GamePath.props" />
++  <Import Project="$(MSBuildProjectDirectory)\..\GamePath.props" Condition="Exists('$(MSBuildProjectDirectory)\..\GamePath.props')" />
++  <!-- Without a local game install (for example, in CI), put the DLL into out\ next to the solution. -->
++  <PropertyGroup Condition="'$(ModDir)' == ''">
++    <ModDir>$(MSBuildProjectDirectory)\..\out</ModDir>
++  </PropertyGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+     <ConfigurationType>DynamicLibrary</ConfigurationType>
+@@ -73,14 +77,14 @@
+   </ImportGroup>
+   <PropertyGroup Label="UserMacros" />
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+-    <IncludePath>$(ProjectDir)src;$(ProjectDir)ext\imgui;$(ProjectDir)ext\dlss\include;$(IncludePath)</IncludePath>
++    <IncludePath>$(ProjectDir)src;$(ProjectDir)$(IntDir);$(ProjectDir)ext\imgui;$(ProjectDir)ext\dlss\include;$(IncludePath)</IncludePath>
+     <LibraryPath>$(ProjectDir)ext\dlss\lib\Windows_x86_64\x64;$(LibraryPath)</LibraryPath>
+     <OutDir>$(ModDir)\</OutDir>
+     <TargetName>EnhancedGraphics_Native</TargetName>
+     <TargetExt>.dll</TargetExt>
+   </PropertyGroup>
+   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+-    <IncludePath>$(ProjectDir)src;$(ProjectDir)ext\imgui;$(ProjectDir)ext\dlss\include;$(IncludePath)</IncludePath>
++    <IncludePath>$(ProjectDir)src;$(ProjectDir)$(IntDir);$(ProjectDir)ext\imgui;$(ProjectDir)ext\dlss\include;$(IncludePath)</IncludePath>
+     <LibraryPath>$(ProjectDir)ext\dlss\lib\Windows_x86_64\x64;$(LibraryPath)</LibraryPath>
+     <OutDir>$(ModDir)\</OutDir>
+     <TargetName>EnhancedGraphics_Native</TargetName>
+@@ -195,6 +199,7 @@
+     <ClCompile Include="src/Services.cpp" />
+     <ClCompile Include="src/Util.cpp" />
+     <ClCompile Include="src/Services/DLSS.cpp" />
++    <ClCompile Include="src/Services/NanGuard.cpp" />
+     <ClCompile Include="src/Services/Debug/DebugPrintFromManaged.cpp" />
+     <ClCompile Include="src/Services/Platform/D3D11/D3D11.cpp" />
+     <ClCompile Include="src/Services/Debug/DisableSteamAppRestart.cpp" />
+@@ -205,6 +210,17 @@
+   <ItemGroup>
+     <None Include="vcpkg.json" />
+   </ItemGroup>
++  <ItemGroup>
++    <!-- The compute shader of the NaN filter. The build writes the bytecode into a header in the intermediate folder. -->
++    <FxCompile Include="src\Shaders\NanGuard.hlsl">
++      <ShaderType>Compute</ShaderType>
++      <ShaderModel>5.0</ShaderModel>
++      <EntryPointName>main</EntryPointName>
++      <VariableName>g_NanGuardCS</VariableName>
++      <HeaderFileOutput>$(IntDir)NanGuardCS.h</HeaderFileOutput>
++      <ObjectFileOutput></ObjectFileOutput>
++    </FxCompile>
++  </ItemGroup>
+   <ItemGroup>
+     <ClInclude Include="ext\dlss\include\nvsdk_ngx.h" />
+     <ClInclude Include="ext\dlss\include\nvsdk_ngx_defs.h" />
+@@ -224,6 +240,7 @@
+     <ClInclude Include="src/Util.hpp" />
+     <ClInclude Include="src/Services.hpp" />
+     <ClInclude Include="src/Services/DLSS.hpp" />
++    <ClInclude Include="src/Services/NanGuard.hpp" />
+     <ClInclude Include="src/Services/Platform/D3D11.hpp" />
+     <ClInclude Include="src\Interop.h" />
+   </ItemGroup>
+diff --git a/Native/src/Interop.cpp b/Native/src/Interop.cpp
+index 786bd67abc6339d795e5b5ae133a11c55769fb36..b19f623d1f77e2a0562eeb3b609bfabecf473717 100644
+--- a/Native/src/Interop.cpp
++++ b/Native/src/Interop.cpp
+@@ -1,5 +1,7 @@
+ ﻿#include "Interop.h"
+ 
++#include <atomic>
++#include <cstdint>
+ #include <vector>
+ 
+ namespace Interop
+@@ -15,7 +17,8 @@ namespace Interop
+         struct
+         {
+             std::vector<FnVoid> OnFrameStartCallbacks;
+-            std::vector<FnVoid> OnBeforePresentCallbacks;
++            // The main thread sets the callback while the render thread can read it.
++            std::atomic<FnRender> OnRenderCallback = nullptr;
+         } _callbacks;
+     }
+ 
+@@ -28,9 +31,9 @@ void Interop::On_Frame(FnVoid&& fn)
+     _callbacks.OnFrameStartCallbacks.push_back(fn);
+ }
+ 
+-void Interop::On_Before_Present(FnVoid&& fn)
++void Interop::On_Render(FnRender fn)
+ {
+-    _callbacks.OnBeforePresentCallbacks.push_back(fn);
++    _callbacks.OnRenderCallback.store(fn);
+ }
+ 
+ DLL_EXPORT void OnRenderEvent(int eventId, void* data) {
+@@ -42,11 +45,11 @@ DLL_EXPORT void OnRenderEvent(int eventId, void* data) {
+             cb();
+         }
+     }
+-    else if (static_cast<Event>(eventId) == Event::RENDER) 
++    else if (static_cast<Event>(eventId) == Event::RENDER)
+     {
+-        for (const FnVoid& cb : _callbacks.OnBeforePresentCallbacks)
++        if (FnRender cb = _callbacks.OnRenderCallback.load())
+         {
+-            cb();
++            cb(data);
+         }
+     }
+ }
+@@ -54,4 +57,4 @@ DLL_EXPORT void OnRenderEvent(int eventId, void* data) {
+ DLL_EXPORT Interop::UnityEventCallback Interop::GetUnityEventFunc()
+ {
+     return OnRenderEvent;
+-}
+\ No newline at end of file
++}
+diff --git a/Native/src/Interop.h b/Native/src/Interop.h
+index 5acb6dcf35a0a065b53054bfeba621144349b210..4e88b7860ee5e5cc1caa92119f9d343559e2d4c7 100644
+--- a/Native/src/Interop.h
++++ b/Native/src/Interop.h
+@@ -5,7 +5,8 @@
+ namespace Interop
+ {
+     using FnVoid = void (*)();
++    using FnRender = void (*)(void* data);
+ 
+     void On_Frame(FnVoid&& fn); // Main thread
+-    void On_Before_Present(FnVoid&& fn); // Render thread
+-}
+\ No newline at end of file
++    void On_Render(FnRender fn); // Render thread. Gets the data value of CommandBuffer.IssuePluginEventAndData.
++}
+diff --git a/Native/src/Main.cpp b/Native/src/Main.cpp
+index 151a6ada9f30c764c4e06c2c157ad93154842a1f..4ee0c49d6b666d739840f84f2f3e7f7f84a0b61c 100644
+--- a/Native/src/Main.cpp
++++ b/Native/src/Main.cpp
+@@ -6,6 +6,8 @@ static void SetupConsole();
+ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID _)
+ {
+     if (reason == DLL_PROCESS_ATTACH) {
++        OpenLogFile(module);
++
+ #ifdef _DEBUG
+         SetupConsole();
+ #endif
+diff --git a/Native/src/Services/DLSS.cpp b/Native/src/Services/DLSS.cpp
+index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..35adc9d6ec13ce62c39a67dcb602e92157a53b6d 100644
+--- a/Native/src/Services/DLSS.cpp
++++ b/Native/src/Services/DLSS.cpp
+@@ -1,307 +1,566 @@
+-#include <d3d11.h>
++#include <d3d11_1.h>
+ #include <nvsdk_ngx.h>
+ #include <nvsdk_ngx_helpers.h>
++#include <wrl/client.h>
+ 
+ #include <Services.hpp>
+ #include <Services/DLSS.hpp>
++#include <Services/NanGuard.hpp>
+ #include <Services/Platform/D3D11.hpp>
+ #include <Util.hpp>
+ 
++#include <atomic>
+ #include <cstdint>
++#include <map>
++#include <memory>
+ #include <mutex>
+-#include <unordered_map>
+-#include <vector>
+ 
+ #include "Interop.h"
+ 
+-#define DLSS_RUN_TESTS 0
++// Threads:
++// - C# calls the exported functions on the main thread, while Unity records the frame.
++// - Unity runs the command buffers later on its render thread. The RENDER plugin event of UpscalePass calls
++//   OnRender on that thread. Only the render thread uses the immediate context and the NGX feature.
++//
++// Each DLSS_Evaluate call makes one packet with a sequence number. C# gives this number to
++// IssuePluginEventAndData, and the render thread runs exactly that packet. Thus two evaluations that Unity
++// records before the render thread runs cannot replace each other.
++
++using Microsoft::WRL::ComPtr;
++
++namespace DLSS {
++
++enum class Status : int32_t {
++    NotInitialized = 0,
++    Ready = 1,
++    Failed = -1,
++};
++
++struct Packet {
++    ComPtr<ID3D11Resource> Color;
++    ComPtr<ID3D11Resource> Output;
++    ComPtr<ID3D11Resource> Depth;
++    ComPtr<ID3D11Resource> MotionVectors;
++    ComPtr<ID3D11Resource> BiasMask;
++    float Sharpness;
++    float JitterX;
++    float JitterY;
++    float MVecScaleX;
++    float MVecScaleY;
++    bool Reset;
++    QualityMode Mode;
++    EvaluationFlags Flags;
++};
++
++// If the render thread does not run the events, do not keep more packets than this. Each packet keeps
++// references to textures of Unity.
++constexpr size_t MaxPendingPackets = 8;
++
++// Both threads read the status. A failure is permanent until the game restarts.
++std::atomic<Status> _status = Status::NotInitialized;
++
++// Data of the main thread and the packets. The render thread takes the lock only to remove packets.
++// Lock order: never take _state.Lock while the thread has _ngxLock.
++struct State {
++    std::mutex Lock;
++    QualityMode SelectedMode {};
++    EvaluationFlags SelectedFlags = EvaluationFlags::None;
++    std::map<uint64_t, std::unique_ptr<Packet>> Pending;
++    uint64_t NextSequence = 1;
++};
++
++// The packets keep references to D3D11 objects. When the game stops, the DLL unloads after the D3D11 device
++// is gone. A release at that time can crash the game. Thus the DLL does not delete these objects; the
++// operating system frees the memory when the process stops. The same applies to the other D3D11 objects that
++// stay for the life of the process.
++State& _state = *new State();
++
++// Only one thread at a time calls NGX.
++std::mutex _ngxLock;
++
++// The NGX feature. Only the render thread uses this data, with _ngxLock.
++struct {
++    NVSDK_NGX_Handle* Handle = nullptr;
++    NVSDK_NGX_Parameter* Params = nullptr;
++    QualityMode Mode {};
++    EvaluationFlags Flags = EvaluationFlags::None;
++    // A new feature has no history. Its first evaluation must tell NGX to reset.
++    bool IsNew = false;
++} _feature;
++
++bool InitializeNgx(ID3D11Device* device);
++int GetDefaultQualityModes(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes);
++int GetQualityModes_Impl(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes);
++bool EnsureFeature(const Packet& packet);
++void ReleaseFeature();
++void RunPacket(const Packet& packet);
++void OnRender(void* data);
++
++QualityMode Normalize(const QualityMode& mode)
++{
++    QualityMode result = mode;
++    if (result.Preset == NVSDK_NGX_PerfQuality_Value_UltraQuality) {
++        // NGX has no Ultra Quality mode.
++        result.Preset = NVSDK_NGX_PerfQuality_Value_MaxQuality;
++    }
++    return result;
++}
+ 
+-namespace DLSS
++bool SameMode(const QualityMode& a, const QualityMode& b)
+ {
+-    void Initialize(ID3D11Device* device, ID3D11DeviceContext* immediateContext);
+-    void Initialize_RunTests();
+-
+-    int GetDefaultQualityModes(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes);
+-    int GetQualityModes_Impl(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes);
+-    void SetQualityMode_Impl(const QualityMode* mode, const EvaluationFlags flags);
+-    void Evaluate_Impl(RenderResource colorIn, RenderResource colorOut, float sharpness, const EvaluationParams* params);
+-
+-    struct {
+-        bool Initialized = false;
+-        std::mutex Lock;
+-        NVSDK_NGX_Handle* Handle = nullptr;
+-        NVSDK_NGX_Parameter* Params = nullptr;
+-        QualityMode Mode;
+-        EvaluationFlags Flags; 
+-        std::unique_ptr<NVSDK_NGX_D3D11_DLSS_Eval_Params> PendingEvalParams;
+-        bool Dirty = false;
+-    } _dlssState;
+-
+-    DLL_EXPORT bool DLSS_Initialize(ID3D11Resource* TexturePtr, const QualityMode* mode, const EvaluationFlags flags);
+-    DLL_EXPORT int DLSS_GetQualityModes(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes);
+-    DLL_EXPORT void DLSS_SetQualityMode(const QualityMode* mode, const EvaluationFlags flags);
+-    DLL_EXPORT void DLSS_Evaluate(RenderResource colorIn, RenderResource colorOut, float sharpness, const EvaluationParams* params);
++    return a.Preset == b.Preset && a.InputWidth == b.InputWidth && a.InputHeight == b.InputHeight
++        && a.FinalWidth == b.FinalWidth && a.FinalHeight == b.FinalHeight;
+ }
+ 
+-bool DLSS::DLSS_Initialize(ID3D11Resource* TexturePtr, const QualityMode* mode, const EvaluationFlags flags)
++DLL_EXPORT int32_t DLSS_Initialize(ID3D11Resource* anyTexture, const QualityMode* mode, EvaluationFlags flags);
++DLL_EXPORT int32_t DLSS_GetStatus();
++DLL_EXPORT int DLSS_GetQualityModes(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes);
++DLL_EXPORT void DLSS_SetQualityMode(const QualityMode* mode, EvaluationFlags flags);
++DLL_EXPORT uint64_t DLSS_Evaluate(RenderResource colorIn, RenderResource colorOut, float sharpness, const EvaluationParams* params);
++}
++
++// Starts NGX one time. Returns the status (see DLSS_GetStatus). After a failure, the mod does not try again.
++int32_t DLSS::DLSS_Initialize(ID3D11Resource* anyTexture, const QualityMode* mode, EvaluationFlags flags)
+ {
+-    std::scoped_lock _(_dlssState.Lock);
+-    
+-    if (_dlssState.Initialized)
++    std::scoped_lock _(_state.Lock);
++
++    if (_status != Status::NotInitialized || !anyTexture || !mode) {
++        return static_cast<int32_t>(_status.load());
++    }
++
++    bool started = false;
+     {
+-        return false;
++        std::scoped_lock ngx(_ngxLock);
++        started = D3D11::Initialize(anyTexture) && InitializeNgx(D3D11::GetDevice());
+     }
+-    
+-    D3D11::Initialize(TexturePtr);
+-    Initialize(D3D11::GetDevice(), D3D11::GetImmediateContext());
+-    SetQualityMode_Impl(mode, flags);
+-    
+-    return true;
++
++    if (!started) {
++        LOG_ERROR("NGX did not start. The mod uses the renderer of the game.\n");
++        _status = Status::Failed;
++        return static_cast<int32_t>(_status.load());
++    }
++
++    _state.SelectedMode = Normalize(*mode);
++    _state.SelectedFlags = flags;
++    Interop::On_Render(OnRender);
++    _status = Status::Ready;
++    LOG_INFO("NGX is ready.\n");
++    return static_cast<int32_t>(_status.load());
++}
++
++// Returns 0 before the first DLSS_Initialize call, 1 when the upscaler can run, -1 after a failure.
++int32_t DLSS::DLSS_GetStatus()
++{
++    return static_cast<int32_t>(_status.load());
+ }
+ 
+ int DLSS::DLSS_GetQualityModes(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes)
+ {
+-    std::scoped_lock _(_dlssState.Lock);
+-    if (!_dlssState.Initialized) {
++    if (_status != Status::Ready) {
+         return GetDefaultQualityModes(finalWidth, finalHeight, outQualityModes);
+     }
+-    
++
++    std::scoped_lock ngx(_ngxLock);
+     return GetQualityModes_Impl(finalWidth, finalHeight, outQualityModes);
+ }
+ 
+-void DLSS::DLSS_SetQualityMode(const QualityMode* mode, const EvaluationFlags flags)
++// Stores the mode. The render thread makes the NGX feature again when it gets a packet with a different mode.
++void DLSS::DLSS_SetQualityMode(const QualityMode* mode, EvaluationFlags flags)
+ {
+-    std::scoped_lock _(_dlssState.Lock);
+-    
+-    if (D3D11::GetDevice() == nullptr) {
++    if (!mode) {
+         return;
+     }
+-    
+-    if (mode->Preset == NVSDK_NGX_PerfQuality_Value_UltraQuality)
+-    {
+-        // Not valid
+-        const_cast<QualityMode*>(mode)->Preset = NVSDK_NGX_PerfQuality_Value_MaxQuality;
+-    }
+-    
+-    SetQualityMode_Impl(mode, flags);
++
++    std::scoped_lock _(_state.Lock);
++    _state.SelectedMode = Normalize(*mode);
++    _state.SelectedFlags = flags;
+ }
+ 
+-void DLSS::DLSS_Evaluate(RenderResource colorIn, RenderResource colorOut, float sharpness, const EvaluationParams* params)
++// Records one evaluation. Returns its sequence number for IssuePluginEventAndData, or 0 if the upscaler cannot
++// run. When the result is 0, C# must write the output itself and must not send the event.
++uint64_t DLSS::DLSS_Evaluate(RenderResource colorIn, RenderResource colorOut, float sharpness, const EvaluationParams* params)
+ {
+-    Evaluate_Impl(colorIn, colorOut, sharpness, params);
++    if (_status != Status::Ready || !colorIn || !colorOut || !params || !params->DepthIn || !params->MvecIn) {
++        return 0;
++    }
++
++    auto packet = std::make_unique<Packet>();
++    packet->Color = static_cast<ID3D11Resource*>(colorIn);
++    packet->Output = static_cast<ID3D11Resource*>(colorOut);
++    packet->Depth = static_cast<ID3D11Resource*>(params->DepthIn);
++    packet->MotionVectors = static_cast<ID3D11Resource*>(params->MvecIn);
++    packet->BiasMask = static_cast<ID3D11Resource*>(params->BiasMaskIn);
++    packet->Sharpness = sharpness;
++    packet->JitterX = params->JitterX;
++    packet->JitterY = params->JitterY;
++    packet->MVecScaleX = params->MVecScaleX;
++    packet->MVecScaleY = params->MVecScaleY;
++    packet->Reset = params->Reset != 0;
++
++    std::scoped_lock _(_state.Lock);
++    packet->Mode = _state.SelectedMode;
++    packet->Flags = _state.SelectedFlags;
++
++    const uint64_t sequence = _state.NextSequence++;
++    _state.Pending.emplace(sequence, std::move(packet));
++
++    while (_state.Pending.size() > MaxPendingPackets) {
++        _state.Pending.erase(_state.Pending.begin());
++    }
++
++    return sequence;
+ }
+ 
+-int DLSS::GetDefaultQualityModes(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes)
++// Render thread, with _ngxLock. Makes the NGX feature again if the mode or the flags changed.
++bool DLSS::EnsureFeature(const Packet& packet)
+ {
+-    auto ScaleResolution = [](NVSDK_NGX_PerfQuality_Value v, uint32_t dim) {
+-        auto ScaleFactor = [v]() -> float
+-        {
+-            switch (v)
+-            {
+-            case NVSDK_NGX_PerfQuality_Value_MaxPerf: return 2.0f;
+-            case NVSDK_NGX_PerfQuality_Value_Balanced: return 1.0f / 0.58f;
+-            case NVSDK_NGX_PerfQuality_Value_MaxQuality: return 1.5;
+-            case NVSDK_NGX_PerfQuality_Value_UltraPerformance: return 3.0f;
+-            case NVSDK_NGX_PerfQuality_Value_UltraQuality: return 1.33f;
+-            case NVSDK_NGX_PerfQuality_Value_DLAA: return 1.0f;
+-            }
+-            
+-            return 1.f;
+-        };
+-        
+-        return static_cast<uint32_t>(static_cast<float>(dim) / ScaleFactor());
++    if (_feature.Handle && SameMode(_feature.Mode, packet.Mode) && _feature.Flags == packet.Flags) {
++        return true;
++    }
++
++    ReleaseFeature();
++
++    NVSDK_NGX_Parameter* params = nullptr;
++    if (FAIL(NVSDK_NGX_D3D11_AllocateParameters(&params))) {
++        _status = Status::Failed;
++        return false;
++    }
++
++    NVSDK_NGX_DLSS_Create_Params createParams = {
++        .Feature = NVSDK_NGX_Feature_Create_Params {
++            .InWidth = packet.Mode.InputWidth,
++            .InHeight = packet.Mode.InputHeight,
++            .InTargetWidth = packet.Mode.FinalWidth,
++            .InTargetHeight = packet.Mode.FinalHeight,
++            .InPerfQualityValue = packet.Mode.Preset,
++        },
++        .InFeatureCreateFlags = static_cast<int>(packet.Flags),
++        .InEnableOutputSubrects = false
+     };
+-    
+-    assert(!_dlssState.Initialized);
+-    
+-    int numModes = 0;
+-    for (int i = 0; i <= NVSDK_NGX_PerfQuality_Value_DLAA; ++i)
++
++    NVSDK_NGX_Handle* handle = nullptr;
++    if (FAIL(NGX_D3D11_CREATE_DLSS_EXT(D3D11::GetImmediateContext(), &handle, params, &createParams))) {
++        DISCARD(NVSDK_NGX_D3D11_DestroyParameters(params));
++        // C# reads the status and uses the renderer of the game from the next frame.
++        LOG_ERROR("Cannot make the DLSS feature for {}x{} to {}x{}.\n",
++            packet.Mode.InputWidth, packet.Mode.InputHeight, packet.Mode.FinalWidth, packet.Mode.FinalHeight);
++        _status = Status::Failed;
++        return false;
++    }
++
++    _feature.Handle = handle;
++    _feature.Params = params;
++    _feature.Mode = packet.Mode;
++    _feature.Flags = packet.Flags;
++    _feature.IsNew = true;
++    LOG_INFO("Made the DLSS feature: {}x{} to {}x{}, {}, flags 0x{:x}.\n",
++        packet.Mode.InputWidth, packet.Mode.InputHeight, packet.Mode.FinalWidth, packet.Mode.FinalHeight,
++        ToString(packet.Mode.Preset), static_cast<int>(packet.Flags));
++    return true;
++}
++
++void DLSS::ReleaseFeature()
++{
++    if (_feature.Handle) {
++        DISCARD(NVSDK_NGX_D3D11_ReleaseFeature(_feature.Handle));
++        _feature.Handle = nullptr;
++    }
++
++    if (_feature.Params) {
++        DISCARD(NVSDK_NGX_D3D11_DestroyParameters(_feature.Params));
++        _feature.Params = nullptr;
++    }
++}
++
++namespace {
++
++// Gives the upscaler a clean D3D11 state, and sets the state of Unity again at the end of the scope.
++// Unity remembers the state that it set and does not set it again if it did not change. The upscaler does not
++// set back all of the state that it changes (for example, the compute shader). Without this scope, Unity can
++// draw with incorrect state after the upscale.
++class ContextStateScope {
++public:
++    explicit ContextStateScope(ID3D11DeviceContext* context)
++        : _context(context)
+     {
+-        if (i == NVSDK_NGX_PerfQuality_Value_UltraQuality)
+-        {
+-            continue;
++        if (EnsureCleanState(context)) {
++            _context1->SwapDeviceContextState(_cleanState.Get(), &_previous);
++            _context->ClearState();
++            return;
+         }
+ 
+-        if (outQualityModes)
+-        {
+-            QualityMode& mode = outQualityModes[numModes];
+-            mode.Preset = static_cast<NVSDK_NGX_PerfQuality_Value>(i);
+-            mode.InputWidth = ScaleResolution(mode.Preset, finalWidth);
+-            mode.InputHeight = ScaleResolution(mode.Preset, finalHeight);
+-            mode.FinalWidth = finalWidth;
+-            mode.FinalHeight = finalHeight;
++        // Without ID3DDeviceContextState, keep the state that the upscaler can leave changed.
++        _context->CSGetShader(&_computeShader, nullptr, nullptr);
++
++        ID3D11RenderTargetView* renderTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
++        ID3D11DepthStencilView* depthStencil = nullptr;
++        _context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, renderTargets, &depthStencil);
++        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
++            _renderTargets[i].Attach(renderTargets[i]);
+         }
++        _depthStencil.Attach(depthStencil);
+ 
+-        numModes++;
++        // The output of the upscale can be a render target of Unity at this time. D3D11 does not let a
++        // resource be a render target and an unordered access view at the same time.
++        _context->OMSetRenderTargets(0, nullptr, nullptr);
+     }
+ 
+-    return numModes;
+-}
++    ~ContextStateScope()
++    {
++        if (_previous) {
++            // Release the references that the upscaler left in the clean state.
++            _context->ClearState();
++            _context1->SwapDeviceContextState(_previous.Get(), nullptr);
++            return;
++        }
+ 
+-int DLSS::GetQualityModes_Impl(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes)
++        ID3D11RenderTargetView* renderTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
++        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
++            renderTargets[i] = _renderTargets[i].Get();
++        }
++
++        _context->CSSetShader(_computeShader.Get(), nullptr, 0);
++        _context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, renderTargets, _depthStencil.Get());
++    }
++
++    ContextStateScope(const ContextStateScope&) = delete;
++    ContextStateScope& operator=(const ContextStateScope&) = delete;
++
++private:
++    // Makes the clean state object one time. Returns false if the device cannot make it.
++    static bool EnsureCleanState(ID3D11DeviceContext* context)
++    {
++        if (_cleanState) {
++            return true;
++        }
++
++        if (_unsupported) {
++            return false;
++        }
++
++        _unsupported = true;
++
++        ComPtr<ID3D11Device> device;
++        context->GetDevice(&device);
++
++        ComPtr<ID3D11Device1> device1;
++        if (FAILED(device.As(&device1)) || FAILED(context->QueryInterface(IID_PPV_ARGS(&_context1)))) {
++            _context1.Reset();
++            LOG_WARNING("D3D11.1 is not available. The mod keeps only a part of the state around the upscale.\n");
++            return false;
++        }
++
++        const D3D_FEATURE_LEVEL featureLevel = device->GetFeatureLevel();
++        const UINT flags = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
++            ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED
++            : 0;
++
++        if (FAIL(device1->CreateDeviceContextState(flags, &featureLevel, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &_cleanState))) {
++            _context1.Reset();
++            LOG_WARNING("Cannot make a device context state. The mod keeps only a part of the state around the upscale.\n");
++            return false;
++        }
++
++        _unsupported = false;
++        return true;
++    }
++
++    // Only the render thread uses these values. They stay for the life of the process (see _state).
++    static inline ComPtr<ID3D11DeviceContext1>& _context1 = *new ComPtr<ID3D11DeviceContext1>();
++    static inline ComPtr<ID3DDeviceContextState>& _cleanState = *new ComPtr<ID3DDeviceContextState>();
++    static inline bool _unsupported = false;
++
++    ID3D11DeviceContext* _context;
++    ComPtr<ID3DDeviceContextState> _previous;
++    ComPtr<ID3D11ComputeShader> _computeShader;
++    ComPtr<ID3D11RenderTargetView> _renderTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
++    ComPtr<ID3D11DepthStencilView> _depthStencil;
++};
++
++// OptiScaler makes a shader resource view with the format of the mask. It does not support typeless formats.
++// If Unity made the mask with DXGI_FORMAT_R8_TYPELESS, copy it into an R8_UNORM texture. Returns nullptr for
++// other formats. Render thread only.
++ID3D11Resource* GetTypedMask(ID3D11DeviceContext* context, ID3D11Resource* mask)
+ {
+-    assert(_dlssState.Initialized);
++    // This texture stays for the life of the process (see _state).
++    static ComPtr<ID3D11Texture2D>& _copy = *new ComPtr<ID3D11Texture2D>();
+ 
+-    NVSDK_NGX_Parameter* params = nullptr;
++    ComPtr<ID3D11Texture2D> texture;
++    if (FAILED(mask->QueryInterface(IID_PPV_ARGS(&texture)))) {
++        return nullptr;
++    }
+ 
+-    if (FAIL(NVSDK_NGX_D3D11_AllocateParameters(&params))) {
+-        return 0;
++    D3D11_TEXTURE2D_DESC desc;
++    texture->GetDesc(&desc);
++
++    if (desc.Format == DXGI_FORMAT_R8_UNORM) {
++        return mask;
+     }
+ 
+-    int count = 0;
++    if (desc.Format != DXGI_FORMAT_R8_TYPELESS || desc.SampleDesc.Count != 1) {
++        return nullptr;
++    }
+ 
+-    if (SUCCEEDED(NVSDK_NGX_D3D11_GetCapabilityParameters(&params))) {
+-        NVSDK_NGX_PerfQuality_Value preset = NVSDK_NGX_PerfQuality_Value_MaxPerf;
+-
+-        while (preset <= NVSDK_NGX_PerfQuality_Value_DLAA) {
+-            uint32_t width = 0, dynWidthMin = 0, dynWidthMax = 0;
+-            uint32_t height = 0, dynHeightMin = 0, dynHeightMax = 0;
+-            float sharpness = 0.0f;
+-
+-            NVSDK_NGX_PerfQuality_Value curPreset = preset;
+-            preset = (NVSDK_NGX_PerfQuality_Value)(curPreset + 1);
+-
+-            if (FAIL(NGX_DLSS_GET_OPTIMAL_SETTINGS(
+-                    params,
+-                    finalWidth, finalHeight,
+-                    curPreset,
+-                    &width, &height,
+-                    &dynWidthMax, &dynHeightMax,
+-                    &dynWidthMin, &dynHeightMin,
+-                    &sharpness))) {
+-                continue;
+-            }
+-
+-            if (width == 0 || height == 0) {
+-                continue;
+-            }
+-
+-            ++count;
+-
+-            if (outQualityModes) {
+-                outQualityModes->Preset = curPreset;
+-                outQualityModes->InputWidth = width;
+-                outQualityModes->InputHeight = height;
+-                outQualityModes->FinalWidth = finalWidth;
+-                outQualityModes->FinalHeight = finalHeight;
+-                ++outQualityModes;
+-            }
++    D3D11_TEXTURE2D_DESC copyDesc = {};
++    if (_copy) {
++        _copy->GetDesc(&copyDesc);
++    }
++
++    if (!_copy || copyDesc.Width != desc.Width || copyDesc.Height != desc.Height) {
++        _copy.Reset();
++        copyDesc = {};
++        copyDesc.Width = desc.Width;
++        copyDesc.Height = desc.Height;
++        copyDesc.MipLevels = 1;
++        copyDesc.ArraySize = 1;
++        copyDesc.Format = DXGI_FORMAT_R8_UNORM;
++        copyDesc.SampleDesc.Count = 1;
++        copyDesc.Usage = D3D11_USAGE_DEFAULT;
++        copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++
++        ComPtr<ID3D11Device> device;
++        context->GetDevice(&device);
++        if (FAIL(device->CreateTexture2D(&copyDesc, nullptr, &_copy))) {
++            return nullptr;
+         }
+     }
+ 
+-    DISCARD(NVSDK_NGX_D3D11_DestroyParameters(params));
+-    return count;
++    context->CopySubresourceRegion(_copy.Get(), 0, 0, 0, 0, mask, 0, nullptr);
++    return _copy.Get();
+ }
+ 
+-void DLSS::SetQualityMode_Impl(const QualityMode* mode, const EvaluationFlags flags)
++// Returns the size of a 2D texture, or 0x0 for other resources.
++void GetSize(ID3D11Resource* resource, uint32_t& width, uint32_t& height)
+ {
+-    assert(_dlssState.Initialized);
+-
+-    if (_dlssState.Handle) {
+-        if (_dlssState.Mode.InputWidth == mode->InputWidth &&
+-            _dlssState.Mode.InputHeight == mode->InputHeight &&
+-            _dlssState.Mode.FinalWidth == mode->FinalWidth &&
+-            _dlssState.Mode.FinalHeight == mode->FinalHeight &&
+-            _dlssState.Flags == flags
+-        ) {
+-            return; // Already selected, no need to recreate.
+-        }
++    width = 0;
++    height = 0;
++
++    ComPtr<ID3D11Texture2D> texture;
++    if (resource && SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) {
++        D3D11_TEXTURE2D_DESC desc;
++        texture->GetDesc(&desc);
++        width = desc.Width;
++        height = desc.Height;
++    }
++}
+ 
+-        DISCARD(NVSDK_NGX_D3D11_ReleaseFeature(_dlssState.Handle));
+-        DISCARD(NVSDK_NGX_D3D11_DestroyParameters(_dlssState.Params));
++}
+ 
+-        _dlssState.Handle = nullptr;
+-        _dlssState.Params = nullptr;
+-    }
++// Render thread. Runs the packet with the sequence number in data.
++void DLSS::OnRender(void* data)
++{
++    const uint64_t sequence = reinterpret_cast<uint64_t>(data);
++    std::unique_ptr<Packet> packet;
+ 
+-    assert(!_dlssState.Handle);
+-    assert(!_dlssState.Params);
++    {
++        std::scoped_lock _(_state.Lock);
+ 
+-    NVSDK_NGX_Parameter* params = nullptr;
++        // Unity runs the command buffers in the order that it recorded them. A packet with a lower number
++        // that is still in the list will not run. Release its references.
++        auto it = _state.Pending.begin();
++        while (it != _state.Pending.end() && it->first < sequence) {
++            it = _state.Pending.erase(it);
++        }
+ 
+-    if (FAIL(NVSDK_NGX_D3D11_AllocateParameters(&params))) {
+-        LOG_ERROR("Failed to AllocateParameters");
+-        return;
++        if (it == _state.Pending.end() || it->first != sequence) {
++            return;
++        }
++
++        packet = std::move(it->second);
++        _state.Pending.erase(it);
+     }
+ 
+-    NVSDK_NGX_DLSS_Create_Params createParams = {
+-        .Feature = NVSDK_NGX_Feature_Create_Params {
+-            .InWidth = mode->InputWidth,
+-            .InHeight = mode->InputHeight,
+-            .InTargetWidth = mode->FinalWidth,
+-            .InTargetHeight = mode->FinalHeight,
+-            .InPerfQualityValue = mode->Preset,
+-        },
+-        .InFeatureCreateFlags = flags,
+-        .InEnableOutputSubrects = false
+-    };
++    // The feature has the sizes of the textures in this packet. When the preset changes, Unity can record
++    // one more frame with textures of the old size. Then the feature follows the textures, and the frame
++    // still gets an upscale.
++    GetSize(packet->Color.Get(), packet->Mode.InputWidth, packet->Mode.InputHeight);
++    GetSize(packet->Output.Get(), packet->Mode.FinalWidth, packet->Mode.FinalHeight);
++
++    if (_status == Status::Ready && packet->Mode.InputWidth && packet->Mode.InputHeight
++        && packet->Mode.FinalWidth && packet->Mode.FinalHeight) {
++        // Do not keep _state.Lock during the upscale. The main thread records the next frame at the same time.
++        std::scoped_lock ngx(_ngxLock);
++
++        // NGX can change the state of the context when it makes the feature. Keep the state of Unity for both.
++        ContextStateScope scope(D3D11::GetImmediateContext());
++        if (EnsureFeature(*packet)) {
++            RunPacket(*packet);
++        }
++    }
+ 
+-    NVSDK_NGX_Handle* handle = nullptr;
++    packet.reset();
+ 
+-    if (FAIL(NGX_D3D11_CREATE_DLSS_EXT(D3D11::GetImmediateContext(), &handle, params, &createParams))) {
+-        DISCARD(NVSDK_NGX_D3D11_DestroyParameters(params));
+-        return;
++    // After a failure, C# does not send more events. Release the references of the packets that will not run.
++    if (_status == Status::Failed) {
++        std::scoped_lock _(_state.Lock);
++        _state.Pending.clear();
+     }
+-
+-    _dlssState.Handle = handle;
+-    _dlssState.Params = params;
+-    _dlssState.Mode = *mode;
+-    _dlssState.Flags = flags;
+-    _dlssState.Dirty = true;
+ }
+ 
+-void DLSS::Evaluate_Impl(RenderResource colorIn, RenderResource colorOut, float sharpness, const EvaluationParams* params)
++// Render thread, with _ngxLock and a ContextStateScope.
++void DLSS::RunPacket(const Packet& packet)
+ {
+-    std::scoped_lock _(_dlssState.Lock);
+-    if (_dlssState.PendingEvalParams)
+-    {
+-        return;
++    const QualityMode& mode = _feature.Mode;
++
++    // The depth and the motion vectors must have the size of the color. During a resize, Unity can give
++    // textures of different sizes. Do not give them to the upscaler.
++    struct Input {
++        ID3D11Resource* Resource;
++        const char* Name;
++    };
++    const Input inputs[] = {
++        { packet.Depth.Get(), "depth" },
++        { packet.MotionVectors.Get(), "motion vector" },
++    };
++
++    for (const Input& input : inputs) {
++        uint32_t width, height;
++        GetSize(input.Resource, width, height);
++        if (width != mode.InputWidth || height != mode.InputHeight) {
++            LOG_WARNING("Skipped one upscale: the {} texture is {}x{}, not {}x{}.\n",
++                input.Name, width, height, mode.InputWidth, mode.InputHeight);
++            return;
++        }
+     }
+ 
+-    assert(_dlssState.Initialized);
+-    assert(_dlssState.Handle);
+-    assert(_dlssState.Params);
++    ID3D11DeviceContext* context = D3D11::GetImmediateContext();
+ 
+-    assert(colorIn);
+-    assert(colorOut);
++    // The bias mask is optional. Use it only if it has the render resolution.
++    ID3D11Resource* biasMask = nullptr;
++    if (packet.BiasMask) {
++        uint32_t width, height;
++        GetSize(packet.BiasMask.Get(), width, height);
++        if (width == mode.InputWidth && height == mode.InputHeight) {
++            biasMask = GetTypedMask(context, packet.BiasMask.Get());
++        }
++    }
+ 
+-    assert(params);
+-    assert(params->DepthIn);
+-    assert(params->MvecIn);
++    ID3D11Resource* color = NanGuard::Apply(context, packet.Color.Get());
+ 
+     NVSDK_NGX_D3D11_DLSS_Eval_Params evalParams = {
+         .Feature = {
+-            .pInColor = (ID3D11Resource*)colorIn,
+-            .pInOutput = (ID3D11Resource*)colorOut,
+-            .InSharpness = sharpness,
++            .pInColor = color,
++            .pInOutput = packet.Output.Get(),
++            .InSharpness = packet.Sharpness,
+         },
+-        .pInDepth = (ID3D11Resource*)params->DepthIn,
+-        .pInMotionVectors = (ID3D11Resource*)params->MvecIn,
+-        .InJitterOffsetX = params->JitterX,
+-        .InJitterOffsetY = params->JitterY,
+-        .InRenderSubrectDimensions = { .Width = _dlssState.Mode.InputWidth, .Height = _dlssState.Mode.InputHeight },
+-        .InReset = _dlssState.Dirty,
+-        .InMVScaleX = params->MVecScaleX,
+-        .InMVScaleY = params->MVecScaleY,
++        .pInDepth = packet.Depth.Get(),
++        .pInMotionVectors = packet.MotionVectors.Get(),
++        .InJitterOffsetX = packet.JitterX,
++        .InJitterOffsetY = packet.JitterY,
++        .InRenderSubrectDimensions = { .Width = mode.InputWidth, .Height = mode.InputHeight },
++        .InReset = (packet.Reset || _feature.IsNew) ? 1 : 0,
++        .InMVScaleX = packet.MVecScaleX,
++        .InMVScaleY = packet.MVecScaleY,
++        .pInBiasCurrentColorMask = biasMask,
+         .InIndicatorInvertYAxis = true
+     };
+-    
+-    _dlssState.Dirty = false;
+-    
+-    evalParams.Feature.pInColor->AddRef();
+-    evalParams.Feature.pInOutput->AddRef();
+-    evalParams.pInDepth->AddRef();
+-    evalParams.pInMotionVectors->AddRef();
+-
+-    _dlssState.PendingEvalParams = std::make_unique<NVSDK_NGX_D3D11_DLSS_Eval_Params>(evalParams);
++
++    DISCARD(NGX_D3D11_EVALUATE_DLSS_EXT(context, _feature.Handle, _feature.Params, &evalParams));
++    _feature.IsNew = false;
+ }
+ 
+-void DLSS::Initialize(ID3D11Device* device, ID3D11DeviceContext* immediateContext)
++bool DLSS::InitializeNgx(ID3D11Device* device)
+ {
+-    if (_dlssState.Initialized) {
+-        return;
+-    }
+-
+     IDXGIAdapter* adapter = D3D11::GetAdapter();
+ 
+     const NVSDK_NGX_FeatureCommonInfo featureCommonInfo = {
+@@ -331,134 +590,96 @@ void DLSS::Initialize(ID3D11Device* device, ID3D11DeviceContext* immediateContex
+     };
+ 
+     NVSDK_NGX_FeatureRequirement requirement = {};
+-
+     if (FAIL(NVSDK_NGX_D3D11_GetFeatureRequirements(adapter, &discovery, &requirement))) {
+-        return;
++        return false;
+     }
+ 
+-    if (FAIL(requirement.FeatureSupported)) {
+-        std::string errorString;
+-
+-        if (requirement.FeatureSupported & NVSDK_NGX_FeatureSupportResult_Supported) {
+-            errorString += " NVSDK_NGX_FeatureSupportResult_Supported";
+-        }
++    if (requirement.FeatureSupported != NVSDK_NGX_FeatureSupportResult_Supported) {
++        LOG_ERROR("DLSS is not supported: {}.\n", ToString(requirement.FeatureSupported));
++        return false;
++    }
+ 
+-        if (requirement.FeatureSupported & NVSDK_NGX_FeatureSupportResult_CheckNotPresent) {
+-            errorString += " NVSDK_NGX_FeatureSupportResult_CheckNotPresent";
+-        }
++    if (FAIL(NVSDK_NGX_D3D11_Init_with_ProjectID(_projectId, _engineType, _engineVersion, TempPath(), device, &featureCommonInfo))) {
++        return false;
++    }
+ 
+-        if (requirement.FeatureSupported & NVSDK_NGX_FeatureSupportResult_DriverVersionUnsupported) {
+-            errorString += " NVSDK_NGX_FeatureSupportResult_DriverVersionUnsupported";
+-        }
++    return true;
++}
+ 
+-        if (requirement.FeatureSupported & NVSDK_NGX_FeatureSupportResult_AdapterUnsupported) {
+-            errorString += " NVSDK_NGX_FeatureSupportResult_AdapterUnsupported";
++int DLSS::GetDefaultQualityModes(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes)
++{
++    // The scale factors of NGX. The mod uses them until NGX is ready and gives its own values.
++    auto ScaleFactor = [](NVSDK_NGX_PerfQuality_Value v) -> float {
++        switch (v) {
++        case NVSDK_NGX_PerfQuality_Value_MaxPerf: return 2.0f;
++        case NVSDK_NGX_PerfQuality_Value_Balanced: return 1.0f / 0.58f;
++        case NVSDK_NGX_PerfQuality_Value_MaxQuality: return 1.5f;
++        case NVSDK_NGX_PerfQuality_Value_UltraPerformance: return 3.0f;
++        case NVSDK_NGX_PerfQuality_Value_UltraQuality: return 1.33f;
++        case NVSDK_NGX_PerfQuality_Value_DLAA: return 1.0f;
+         }
++        return 1.0f;
++    };
+ 
+-        if (requirement.FeatureSupported & NVSDK_NGX_FeatureSupportResult_OSVersionBelowMinimumSupported) {
+-            errorString += " NVSDK_NGX_FeatureSupportResult_OSVersionBelowMinimumSupported";
++    int numModes = 0;
++    for (int i = 0; i <= NVSDK_NGX_PerfQuality_Value_DLAA; ++i) {
++        if (i == NVSDK_NGX_PerfQuality_Value_UltraQuality) {
++            continue;
+         }
+ 
+-        if (requirement.FeatureSupported & NVSDK_NGX_FeatureSupportResult_NotImplemented) {
+-            errorString += " NVSDK_NGX_FeatureSupportResult_NotImplemented";
++        if (outQualityModes) {
++            const auto preset = static_cast<NVSDK_NGX_PerfQuality_Value>(i);
++            QualityMode& mode = outQualityModes[numModes];
++            mode.Preset = preset;
++            mode.InputWidth = static_cast<uint32_t>(static_cast<float>(finalWidth) / ScaleFactor(preset));
++            mode.InputHeight = static_cast<uint32_t>(static_cast<float>(finalHeight) / ScaleFactor(preset));
++            mode.FinalWidth = finalWidth;
++            mode.FinalHeight = finalHeight;
+         }
+ 
+-        LOG_ERROR("NVSDK_NGX_D3D11_GetFeatureRequirements failed: {}\n", errorString);
+-        return;
+-    }
+-
+-    if (FAIL(NVSDK_NGX_D3D11_Init_with_ProjectID(_projectId, _engineType, _engineVersion, TempPath(), device, &featureCommonInfo))) {
+-        return;
++        numModes++;
+     }
+ 
+-    Interop::On_Before_Present([]() {
+-        std::lock_guard _(_dlssState.Lock);
+-
+-        NVSDK_NGX_D3D11_DLSS_Eval_Params* params = _dlssState.PendingEvalParams.get();
+-
+-        if (params) {
+-            // Validate that all the resources still match (this can fail if any resizing is happening).
+-            std::vector<std::tuple<ID3D11Resource*, uint32_t, uint32_t>> inputs = {
+-                { params->Feature.pInColor, _dlssState.Mode.InputWidth, _dlssState.Mode.InputHeight },
+-                { params->Feature.pInOutput, _dlssState.Mode.FinalWidth, _dlssState.Mode.FinalHeight },
+-                { params->pInDepth, _dlssState.Mode.InputWidth, _dlssState.Mode.InputHeight },
+-                { params->pInMotionVectors, _dlssState.Mode.InputWidth, _dlssState.Mode.InputHeight },
+-            };
+-
+-            bool validationFailure = false;
+-
+-            for (auto& [res, width, height] : inputs) {
+-                D3D11_TEXTURE2D_DESC desc = {};
+-                if (ID3D11Texture2D * tex; SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) {
+-                    tex->GetDesc(&desc);
+-                    tex->Release();
+-                }
+-
+-                if (desc.Width != width || desc.Height != height) {
+-                    LOG_WARNING("DLSS input texture size mismatch: {}x{} vs {}x{} - {}\n", desc.Width, desc.Height, width, height, D3D11::GetDebugName(res));
+-                    validationFailure = true;
+-                }
+-            }
+-
+-            if (!validationFailure) {
+-                DISCARD(NGX_D3D11_EVALUATE_DLSS_EXT(D3D11::GetImmediateContext(), _dlssState.Handle, _dlssState.Params, params));
+-            }
+-
+-            params->Feature.pInColor->Release();
+-            params->Feature.pInOutput->Release();
+-            params->pInDepth->Release();
+-            params->pInMotionVectors->Release();
+-
+-            _dlssState.PendingEvalParams.reset();
+-        }
+-    });
+-    
+-    #if 0
+-    DXGI::On_ResizeBuffers([]() {
+-        if (const NVSDK_NGX_D3D11_DLSS_Eval_Params* params = _dlssState.PendingEvalParams.get())
+-        {
+-            params->Feature.pInColor->Release();
+-            params->Feature.pInOutput->Release();
+-            params->pInDepth->Release();
+-            params->pInMotionVectors->Release();
+-
+-            _dlssState.PendingEvalParams.reset();
+-        }
+-    });
+-    #endif
+-    
+-    _dlssState.Initialized = true;
+-
+-    Initialize_RunTests();
++    return numModes;
+ }
+ 
+-void DLSS::Initialize_RunTests()
++// With _ngxLock.
++int DLSS::GetQualityModes_Impl(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes)
+ {
+-#if DLSS_RUN_TESTS == 0
+-    return;
+-#endif
+-
+-    assert(_dlssState.Initialized);
+-
+-    int numModes = DLSS_GetQualityModes(1920, 1080, nullptr);
+-    assert(numModes > 0);
++    NVSDK_NGX_Parameter* params = nullptr;
++    if (FAIL(NVSDK_NGX_D3D11_GetCapabilityParameters(&params))) {
++        return 0;
++    }
+ 
+-    std::vector<QualityMode> modes(numModes);
+-    int numModesWithData = DLSS_GetQualityModes(1920, 1080, modes.data());
+-    assert(numModesWithData > 0);
++    int count = 0;
++    for (int i = 0; i <= NVSDK_NGX_PerfQuality_Value_DLAA; ++i) {
++        const auto preset = static_cast<NVSDK_NGX_PerfQuality_Value>(i);
++        uint32_t width = 0, dynWidthMin = 0, dynWidthMax = 0;
++        uint32_t height = 0, dynHeightMin = 0, dynHeightMax = 0;
++        float sharpness = 0.0f;
++
++        if (FAIL(NGX_DLSS_GET_OPTIMAL_SETTINGS(params, finalWidth, finalHeight, preset,
++                &width, &height, &dynWidthMax, &dynHeightMax, &dynWidthMin, &dynHeightMin, &sharpness))) {
++            continue;
++        }
+ 
+-    DLSS_SetQualityMode(&modes[0], {});
+-    assert(_dlssState.Handle);
+-    assert(_dlssState.Params);
++        if (width == 0 || height == 0) {
++            continue;
++        }
+ 
+-    NVSDK_NGX_Handle* handle = _dlssState.Handle;
+-    NVSDK_NGX_Parameter* params = _dlssState.Params;
++        if (outQualityModes) {
++            outQualityModes[count] = QualityMode {
++                .Preset = preset,
++                .InputWidth = width,
++                .InputHeight = height,
++                .FinalWidth = finalWidth,
++                .FinalHeight = finalHeight,
++            };
++        }
+ 
+-    DLSS_SetQualityMode(&modes[0], {});
+-    assert(_dlssState.Handle == handle);
+-    assert(_dlssState.Params == params);
++        ++count;
++    }
+ 
+-    DLSS_SetQualityMode(&modes[1], {});
+-    assert(_dlssState.Handle && _dlssState.Handle != handle);
+-    assert(_dlssState.Params && _dlssState.Params != params);
++    DISCARD(NVSDK_NGX_D3D11_DestroyParameters(params));
++    return count;
+ }
+diff --git a/Native/src/Services/DLSS.hpp b/Native/src/Services/DLSS.hpp
+index 5169225e8177e0b47e823f3243bce4dc6ca2b86c..42d3fc9d892deca9f619968d2641b4e27bbea996 100644
+--- a/Native/src/Services/DLSS.hpp
++++ b/Native/src/Services/DLSS.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <compare>
++#include <cstdint>
+ 
+ namespace DLSS {
+ 
+@@ -18,13 +19,19 @@ enum EvaluationFlags {
+     AlphaUpscaling  = 1 << 7,
+ };
+ 
++// The C# struct DlssUpscaler.EvaluationParams must have the same layout.
+ struct EvaluationParams {
+     RenderResource DepthIn;
+     RenderResource MvecIn;
++    // Optional. An R8 texture with the render resolution. A value of 1 tells the upscaler to use less history
++    // for that pixel. The mod writes 1 for cloth that has no motion vectors.
++    RenderResource BiasMaskIn;
+     float JitterX;
+     float JitterY;
+     float MVecScaleX;
+     float MVecScaleY;
++    // Not 0: the upscaler must not use the history of the previous frames (for example, after a camera cut).
++    int32_t Reset;
+ };
+ 
+ struct QualityMode {
+diff --git a/Native/src/Services/NanGuard.cpp b/Native/src/Services/NanGuard.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388a5212c7e
+--- /dev/null
++++ b/Native/src/Services/NanGuard.cpp
+@@ -0,0 +1,207 @@
++#include <d3d11.h>
++#include <wrl/client.h>
++
++#include <Services/NanGuard.hpp>
++#include <Util.hpp>
++
++// Made by the build from Shaders/NanGuard.hlsl (FxCompile in the project file).
++#include <NanGuardCS.h>
++
++using Microsoft::WRL::ComPtr;
++
++namespace {
++
++constexpr UINT GroupSize = 8;
++
++// Only the render thread uses this data.
++struct Filter {
++    // After a failure, the filter stays off until the game restarts. The upscaler then gets the original color.
++    bool Disabled = false;
++    ComPtr<ID3D11ComputeShader> Shader;
++    // A copy of the input. A copy operation is not affected by the bindings of Unity. Thus the shader can read
++    // the copy, also when Unity still has the input bound as a render target.
++    ComPtr<ID3D11Texture2D> Copy;
++    ComPtr<ID3D11ShaderResourceView> CopySrv;
++    ComPtr<ID3D11Texture2D> Output;
++    ComPtr<ID3D11UnorderedAccessView> OutputUav;
++    D3D11_TEXTURE2D_DESC InputDesc = {};
++};
++
++// The D3D11 objects stay for the life of the process. A release when the DLL unloads can crash the game,
++// because the D3D11 device can be gone at that time.
++Filter& _filter = *new Filter();
++
++// Returns the typed format to read the texture, or DXGI_FORMAT_UNKNOWN for formats that cannot keep NaN.
++DXGI_FORMAT GetFloatFormat(DXGI_FORMAT format)
++{
++    switch (format) {
++    case DXGI_FORMAT_R11G11B10_FLOAT:
++        return DXGI_FORMAT_R11G11B10_FLOAT;
++    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
++    case DXGI_FORMAT_R16G16B16A16_FLOAT:
++        return DXGI_FORMAT_R16G16B16A16_FLOAT;
++    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
++    case DXGI_FORMAT_R32G32B32A32_FLOAT:
++        return DXGI_FORMAT_R32G32B32A32_FLOAT;
++    default:
++        return DXGI_FORMAT_UNKNOWN;
++    }
++}
++
++bool SupportsTypedUavStore(ID3D11Device* device, DXGI_FORMAT format)
++{
++    UINT support = 0;
++    return SUCCEEDED(device->CheckFormatSupport(format, &support)) && (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW);
++}
++
++bool SameInput(const D3D11_TEXTURE2D_DESC& a, const D3D11_TEXTURE2D_DESC& b)
++{
++    return a.Width == b.Width && a.Height == b.Height && a.Format == b.Format;
++}
++
++void Disable(const char* reason)
++{
++    _filter = {};
++    _filter.Disabled = true;
++    LOG_ERROR("The NaN filter is off: {}.\n", reason);
++}
++
++// Makes the copy and the output textures again when the size or the format of the input changes.
++bool EnsureTextures(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& inputDesc, DXGI_FORMAT readFormat)
++{
++    if (_filter.Output && SameInput(_filter.InputDesc, inputDesc)) {
++        return true;
++    }
++
++    _filter.Copy.Reset();
++    _filter.CopySrv.Reset();
++    _filter.Output.Reset();
++    _filter.OutputUav.Reset();
++
++    D3D11_TEXTURE2D_DESC copyDesc = {};
++    copyDesc.Width = inputDesc.Width;
++    copyDesc.Height = inputDesc.Height;
++    copyDesc.MipLevels = 1;
++    copyDesc.ArraySize = 1;
++    // A copy operation needs formats of the same group. Thus use the format of the input, also if it is typeless.
++    copyDesc.Format = inputDesc.Format;
++    copyDesc.SampleDesc.Count = 1;
++    copyDesc.Usage = D3D11_USAGE_DEFAULT;
++    copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++
++    if (FAIL(device->CreateTexture2D(&copyDesc, nullptr, &_filter.Copy))) {
++        return false;
++    }
++
++    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
++    srvDesc.Format = readFormat;
++    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++    srvDesc.Texture2D.MipLevels = 1;
++
++    if (FAIL(device->CreateShaderResourceView(_filter.Copy.Get(), &srvDesc, &_filter.CopySrv))) {
++        return false;
++    }
++
++    // Keep the format of the input if a compute shader can write it. Else use RGBA16F.
++    D3D11_TEXTURE2D_DESC outputDesc = copyDesc;
++    outputDesc.Format = SupportsTypedUavStore(device, readFormat) ? readFormat : DXGI_FORMAT_R16G16B16A16_FLOAT;
++    outputDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
++
++    if (FAIL(device->CreateTexture2D(&outputDesc, nullptr, &_filter.Output))) {
++        return false;
++    }
++
++    if (FAIL(device->CreateUnorderedAccessView(_filter.Output.Get(), nullptr, &_filter.OutputUav))) {
++        return false;
++    }
++
++    _filter.InputDesc = inputDesc;
++    LOG_INFO("NaN filter: {}x{}, input format {}, output format {}.\n",
++        inputDesc.Width, inputDesc.Height, static_cast<int>(inputDesc.Format), static_cast<int>(outputDesc.Format));
++    return true;
++}
++
++// Keeps the compute shader state of Unity and sets it again at the end of the scope.
++// Unity remembers which state it set. If the mod changes the state and does not set it back, Unity can skip
++// a necessary binding later.
++class ComputeStateScope {
++public:
++    explicit ComputeStateScope(ID3D11DeviceContext* context)
++        : _context(context)
++    {
++        _context->CSGetShader(&_shader, nullptr, nullptr);
++        _context->CSGetShaderResources(0, 1, &_srv);
++        _context->CSGetUnorderedAccessViews(0, 1, &_uav);
++    }
++
++    ~ComputeStateScope()
++    {
++        ID3D11ShaderResourceView* srvs[] = { _srv.Get() };
++        ID3D11UnorderedAccessView* uavs[] = { _uav.Get() };
++        _context->CSSetShader(_shader.Get(), nullptr, 0);
++        _context->CSSetShaderResources(0, 1, srvs);
++        _context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
++    }
++
++    ComputeStateScope(const ComputeStateScope&) = delete;
++    ComputeStateScope& operator=(const ComputeStateScope&) = delete;
++
++private:
++    ID3D11DeviceContext* _context;
++    ComPtr<ID3D11ComputeShader> _shader;
++    ComPtr<ID3D11ShaderResourceView> _srv;
++    ComPtr<ID3D11UnorderedAccessView> _uav;
++};
++
++}
++
++ID3D11Resource* NanGuard::Apply(ID3D11DeviceContext* context, ID3D11Resource* color)
++{
++    if (_filter.Disabled || !context || !color) {
++        return color;
++    }
++
++    ComPtr<ID3D11Texture2D> input;
++    if (FAILED(color->QueryInterface(IID_PPV_ARGS(&input)))) {
++        return color;
++    }
++
++    D3D11_TEXTURE2D_DESC inputDesc = {};
++    input->GetDesc(&inputDesc);
++
++    const DXGI_FORMAT readFormat = GetFloatFormat(inputDesc.Format);
++    if (readFormat == DXGI_FORMAT_UNKNOWN || inputDesc.SampleDesc.Count != 1 || inputDesc.ArraySize != 1) {
++        // UNORM formats cannot keep NaN. The filter does not support multisampled textures and arrays.
++        return color;
++    }
++
++    ComPtr<ID3D11Device> device;
++    context->GetDevice(&device);
++
++    if (!_filter.Shader) {
++        if (FAIL(device->CreateComputeShader(g_NanGuardCS, sizeof(g_NanGuardCS), nullptr, &_filter.Shader))) {
++            Disable("cannot make the compute shader");
++            return color;
++        }
++    }
++
++    if (!EnsureTextures(device.Get(), inputDesc, readFormat)) {
++        Disable("cannot make the textures");
++        return color;
++    }
++
++    context->CopySubresourceRegion(_filter.Copy.Get(), 0, 0, 0, 0, color, 0, nullptr);
++
++    {
++        ComputeStateScope scope(context);
++
++        ID3D11ShaderResourceView* srvs[] = { _filter.CopySrv.Get() };
++        ID3D11UnorderedAccessView* uavs[] = { _filter.OutputUav.Get() };
++        context->CSSetShader(_filter.Shader.Get(), nullptr, 0);
++        context->CSSetShaderResources(0, 1, srvs);
++        context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
++        context->Dispatch((inputDesc.Width + GroupSize - 1) / GroupSize, (inputDesc.Height + GroupSize - 1) / GroupSize, 1);
++    }
++
++    return _filter.Output.Get();
++}
+diff --git a/Native/src/Services/NanGuard.hpp b/Native/src/Services/NanGuard.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4db0c3a5c6134068199f4bb71d5b4ea538e2693a
+--- /dev/null
++++ b/Native/src/Services/NanGuard.hpp
+@@ -0,0 +1,12 @@
++#pragma once
++
++struct ID3D11DeviceContext;
++struct ID3D11Resource;
++
++namespace NanGuard {
++
++// Render thread. Copies the color texture into a texture of the mod and replaces NaN and infinite values.
++// Returns the clean texture. If the filter cannot run, returns the original texture.
++ID3D11Resource* Apply(ID3D11DeviceContext* context, ID3D11Resource* color);
++
++}
+diff --git a/Native/src/Services/Platform/D3D11.hpp b/Native/src/Services/Platform/D3D11.hpp
+index 1ab5c8d0bc981c006350f7debc15287866e91ea8..7fb99d2f78e68dc05fed5472b77f3f1e58d1a41e 100644
+--- a/Native/src/Services/Platform/D3D11.hpp
++++ b/Native/src/Services/Platform/D3D11.hpp
+@@ -29,5 +29,6 @@ std::string GetDebugName(DXGI_FORMAT);
+ 
+ ID3D11Resource* GetResource(ID3D11View*);
+ 
+-void Initialize(ID3D11Resource* TexturePtr);
++// Gets the device, the immediate context and the adapter of the texture. Returns false if one is missing.
++bool Initialize(ID3D11Resource* TexturePtr);
+ }
+diff --git a/Native/src/Services/Platform/D3D11/D3D11.cpp b/Native/src/Services/Platform/D3D11/D3D11.cpp
+index 090738cc89a343132e445a9f3a97cded9453f245..de50c7f38fc75caec9adddb481fc7102afd0cae9 100644
+--- a/Native/src/Services/Platform/D3D11/D3D11.cpp
++++ b/Native/src/Services/Platform/D3D11/D3D11.cpp
+@@ -38,28 +38,39 @@ ID3D11Resource* D3D11::GetResource(ID3D11View* view)
+     return res;
+ }
+ 
+-void D3D11::Initialize(ID3D11Resource* TexturePtr)
++bool D3D11::Initialize(ID3D11Resource* TexturePtr)
+ {
+     using namespace D3D11::Internal;
+-    
+-    ID3D11Device* dev = nullptr;
++
++    if (!TexturePtr) {
++        return false;
++    }
++
++    ComPtr<ID3D11Device> dev;
+     TexturePtr->GetDevice(&dev);
+-    assert(dev);
+-    
+-    ID3D11DeviceContext* ctx = nullptr;
++    if (!dev) {
++        return false;
++    }
++
++    ComPtr<ID3D11DeviceContext> ctx;
+     dev->GetImmediateContext(&ctx);
+-    assert(ctx);
+-    
+-    IDXGIDevice* dxgiDev = nullptr;
+-    HRESULT res = dev->QueryInterface(IID_PPV_ARGS(&dxgiDev));
+-    assert(SUCCEEDED(res));
+-    assert(dxgiDev);
+-    
+-    IDXGIAdapter* dxgiAdp = nullptr;
+-    dxgiDev->GetAdapter(&dxgiAdp);
+-    assert(dxgiAdp);
+-    
+-    _d3d11State.Device = dev;
+-    _d3d11State.DeviceContext = ctx;
+-    _d3d11State.Adapter = dxgiAdp;
++    if (!ctx) {
++        return false;
++    }
++
++    ComPtr<IDXGIDevice> dxgiDev;
++    if (FAIL(dev->QueryInterface(IID_PPV_ARGS(&dxgiDev)))) {
++        return false;
++    }
++
++    ComPtr<IDXGIAdapter> dxgiAdp;
++    if (FAIL(dxgiDev->GetAdapter(&dxgiAdp))) {
++        return false;
++    }
++
++    // Keep the references until the game stops.
++    _d3d11State.Device = dev.Detach();
++    _d3d11State.DeviceContext = ctx.Detach();
++    _d3d11State.Adapter = dxgiAdp.Detach();
++    return true;
+ }
+diff --git a/Native/src/Shaders/NanGuard.hlsl b/Native/src/Shaders/NanGuard.hlsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a7bffe2cca6c5a4b3b10cfff94758b7e2b8ebd6
+--- /dev/null
++++ b/Native/src/Shaders/NanGuard.hlsl
+@@ -0,0 +1,31 @@
++// Copies the color of the frame before the upscale. A pixel with a NaN or infinite value becomes black. The
++// other values stay in the range 0 to 64512. A NaN value in the input of the upscaler goes into its history and
++// becomes a black square that stays for many frames.
++
++Texture2D<float4> Input : register(t0);
++RWTexture2D<float4> Output : register(u0);
++
++// The largest value of the 10-bit channel of DXGI_FORMAT_R11G11B10_FLOAT. The other float formats can also
++// keep this value.
++static const float MaxValue = 64512.0;
++
++// Look at the exponent bits. The compiler can remove isnan() and isinf() when it optimizes the code.
++bool IsFinite(float4 value)
++{
++    const uint4 exponent = asuint(value) & 0x7F800000u;
++    return all(exponent != 0x7F800000u);
++}
++
++[numthreads(8, 8, 1)]
++void main(uint3 id : SV_DispatchThreadID)
++{
++    uint width, height;
++    Output.GetDimensions(width, height);
++    if (id.x >= width || id.y >= height) {
++        return;
++    }
++
++    // Replace the full pixel. If only one channel changes, the pixel gets an incorrect color.
++    const float4 color = Input.Load(int3(id.xy, 0));
++    Output[id.xy] = IsFinite(color) ? clamp(color, 0.0, MaxValue) : float4(0.0, 0.0, 0.0, 0.0);
++}
+diff --git a/Native/src/Util.cpp b/Native/src/Util.cpp
+index b50c3ad8d4c313be2817bff1030ba8cdbe24e0b8..b7f929a8e56cff378f8e73ab13f35e0bde8b0d34 100644
+--- a/Native/src/Util.cpp
++++ b/Native/src/Util.cpp
+@@ -4,6 +4,45 @@
+ 
+ #include <Util.hpp>
+ 
++#include <cstdio>
++#include <mutex>
++#include <share.h>
++
++namespace {
++std::mutex _logLock;
++FILE* _logFile = nullptr;
++}
++
++void OpenLogFile(HMODULE module)
++{
++    wchar_t path[MAX_PATH];
++    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
++    if (length == 0 || length >= MAX_PATH) {
++        return;
++    }
++
++    std::filesystem::path logPath(std::wstring(path, length));
++    logPath.replace_extension(L".log");
++
++    std::scoped_lock _(_logLock);
++    // Write a new file for each game start. Other processes can read the file while the game runs.
++    _logFile = _wfsopen(logPath.c_str(), L"w", _SH_DENYWR);
++}
++
++void WriteLogFile(const std::string& line)
++{
++    std::scoped_lock _(_logLock);
++    if (!_logFile) {
++        return;
++    }
++
++    std::fputs(line.c_str(), _logFile);
++    if (line.empty() || line.back() != '\n') {
++        std::fputc('\n', _logFile);
++    }
++    std::fflush(_logFile);
++}
++
+ const char* ToString(HRESULT value)
+ {
+     return FromWideTemp(_com_error(value).ErrorMessage());
+@@ -100,13 +139,20 @@ const char* ToString(NVSDK_NGX_PerfQuality_Value value)
+ const char* ToString(REFIID riid)
+ {
+     LPOLESTR str = nullptr;
+-    DISCARD(StringFromIID(riid, &str));
+-    return FromWideTemp(str);
++    if (FAILED(StringFromIID(riid, &str))) {
++        return "(unknown)";
++    }
++
++    // FromWideTemp copies the text into a buffer of the thread. Then the COM string can go.
++    const char* result = FromWideTemp(str);
++    CoTaskMemFree(str);
++    return result;
+ }
+ 
+ const char* FromWideTemp(const wchar_t* str)
+ {
+-    static char conv[512];
++    // Each thread has its own buffer. The main thread and the render thread can both call this function.
++    thread_local char conv[512];
+     assert(sizeof(conv) >= MB_CUR_MAX + 1);
+ 
+     size_t convertedChars = 0;
+diff --git a/Native/src/Util.hpp b/Native/src/Util.hpp
+index c08dd6f569b2b2fd25120bb725336186c2ef1db0..7d00649f110931b183d793894f1798eeeabd804d 100644
+--- a/Native/src/Util.hpp
++++ b/Native/src/Util.hpp
+@@ -65,6 +65,11 @@ IID IIDFromString(const char* str);
+ const wchar_t* TempPath();
+ const char* TempPathShort();
+ 
++// The release build has no console. Under Proton, OutputDebugString output is not visible either.
++// Thus the log also goes to a file next to the DLL: EnhancedGraphics_Native.log.
++void OpenLogFile(HMODULE module);
++void WriteLogFile(const std::string& line);
++
+ enum class LogLevel {
+     Error,
+     Warning,
+@@ -112,6 +117,7 @@ void LOG(LogLevel logLevel, fmt::format_string<Args...> fmt, Args&&... args)
+     std::string formatted = fmt::format("{} {}", severity, fmt::format(fmt, std::forward<Args>(args)...));
+     std::printf("%s%s%s", colApply, formatted.c_str(), colRevert);
+     OutputDebugStringA(formatted.c_str());
++    WriteLogFile(formatted);
+ }
+ 
+ template <typename... Args>
+@@ -180,13 +186,14 @@ template <typename T>
+ ResultLogger<T>::ResultLogger(T result, const char* expr, const char* func, const char* file, int line)
+     : _result(result)
+ {
+-    static const char* _lastExpr;
+-    static bool _lastExprWarned = false;
++    // The main thread and the render thread both log results. Each thread has its own copy.
++    thread_local const char* _lastExpr = nullptr;
++    thread_local bool _lastExprWarned = false;
+     
+     const bool success = bool(*this);
+ 
+     if (success && _lastExpr == expr) { 
+-        if (_lastExprWarned) {
++        if (!_lastExprWarned) {
+             LOG_DEBUGV(" (repeated)");
+             _lastExprWarned = true;
+         }

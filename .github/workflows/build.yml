@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Native DLL (MSVC, x64)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Get the upstream mod and apply the patch
+        shell: bash
+        run: tools/mod-checkout.sh --sdk
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Connect vcpkg to MSBuild
+        shell: pwsh
+        run: '& "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" integrate install'
+
+      - name: Build
+        shell: pwsh
+        run: >
+          msbuild mod/work/Native/EnhancedGraphics_Native.vcxproj -m -nologo -v:minimal
+          -p:Configuration=Release -p:Platform=x64 "-p:ModDir=$env:GITHUB_WORKSPACE\out"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: EnhancedGraphics_Native
+          path: |
+            out/EnhancedGraphics_Native.dll
+            out/EnhancedGraphics_Native.pdb
+          if-no-files-found: error
+
+  scripts:
+    name: Scripts and patch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the shell scripts
+        run: shellcheck -x tools/*.sh install/*.sh
+
+      - name: Check that the patch applies
+        run: tools/mod-checkout.sh

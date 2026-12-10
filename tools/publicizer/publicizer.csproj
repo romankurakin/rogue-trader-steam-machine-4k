@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Small tool for tools/build-managed.sh. It uses the dnlib.dll that comes with Unity Mod Manager. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Use the newest runtime of the installed SDK. Then the build does not download a targeting pack. -->
+    <TargetFramework>net$(NETCoreAppMaximumVersion)</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="dnlib">
+      <HintPath>$(DnlibPath)</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>
