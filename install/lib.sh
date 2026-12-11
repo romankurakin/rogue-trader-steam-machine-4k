@@ -120,7 +120,9 @@ def find(node):
 
 
 def parse(value):
-    """A value in the values file is true, false, a number or text."""
+    """A value in the values file is true, false, a number, text or text in quotes ("100" is text)."""
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return value[1:-1]
     if value in ("true", "false"):
         return value == "true"
     for number in (int, float):

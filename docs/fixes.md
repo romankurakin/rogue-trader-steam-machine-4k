@@ -74,6 +74,13 @@ Thus the mod keeps a copy of these rows in `general_settings.json` (the keys tha
 The row has the same line at the left side as the other rows that the quality preset controls.
 The title, the tooltip and the reasons for unavailable rows have texts in all the languages of the game.
 
+The mod adds the graphics quality preset "Steam Machine" at the end of the list. It has the values of
+[Game: Options > Graphics](settings.md#game-options--graphics): the Ultra preset with the changes for the
+Steam Machine, the FSR rows included. The game saves the preset as the text "100" in
+`settings.graphics.quality`. At each start, the mod sets the values of the preset again, as the game does
+for its own presets. If you change a row, the game shows Custom. The uninstaller puts back the graphics
+quality that you had before the install.
+
 ## Game exit
 
 The game crashes after its quit procedure, also without mods. Then Unity shows its crash window.

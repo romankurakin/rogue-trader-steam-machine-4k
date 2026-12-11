@@ -1020,10 +1020,10 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
              buffer.m_Jitter = jitter.Offset;
 diff --git a/Mod/Game/Presets.cs b/Mod/Game/Presets.cs
 new file mode 100644
-index 0000000000000000000000000000000000000000..42dceea397118f42673091087adc0bfaa3ba9b57
+index 0000000000000000000000000000000000000000..5cdeb3778a8c172856c130a0f6244d7c12e56565
 --- /dev/null
 +++ b/Mod/Game/Presets.cs
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,127 @@
 +﻿using HarmonyLib;
 +using Kingmaker.Settings;
 +using Kingmaker.Settings.Entities;
@@ -1041,12 +1041,18 @@ index 0000000000000000000000000000000000000000..42dceea397118f42673091087adc0bfa
 +// - The mod keeps a copy of these rows in the settings file of the game. Each start, the game applies the saved
 +//   preset before it loads the mods, thus the patches cannot stop it. When the settings are ready, the mod sets
 +//   the rows from the copy again.
++// The Steam Machine preset of the mod is different: it sets all the rows (see SteamMachinePreset).
 +[HarmonyPatch]
 +internal static class Presets {
 +    // The player selects a preset in the graphics menu.
 +    [HarmonyPatch(typeof(GraphicsPresetsController), nameof(GraphicsPresetsController.SetTempValuesFromPreset))]
 +    [HarmonyPrefix]
 +    private static void SetTempValuesFromPreset(GraphicsSettings settings, ref GraphicsPreset preset) {
++        if (SteamMachinePreset.Is(preset)) {
++            SteamMachinePreset.Applied();
++            return;
++        }
++
 +        preset = WithDisplayValues(preset, settings);
 +    }
 +
@@ -1055,7 +1061,9 @@ index 0000000000000000000000000000000000000000..42dceea397118f42673091087adc0bfa
 +        nameof(GraphicsPresetsController.DefaultImplementation.AreTempValuesMatchesPreset))]
 +    [HarmonyPrefix]
 +    private static void AreTempValuesMatchesPreset(GraphicsSettings ___m_Settings, ref GraphicsPreset preset) {
-+        preset = WithDisplayValues(preset, ___m_Settings);
++        if (!SteamMachinePreset.Is(preset)) {
++            preset = WithDisplayValues(preset, ___m_Settings);
++        }
 +    }
 +
 +    // Call each frame. When the settings of the game are ready, sets the rows from the copy one time.
@@ -1081,6 +1089,7 @@ index 0000000000000000000000000000000000000000..42dceea397118f42673091087adc0bfa
 +
 +        StoreCopy();
 +        SettingsController.Instance.OnConfirmedAllSettings += StoreCopy;
++        SteamMachinePreset.Start();
 +    }
 +
 +    // Returns a copy of the preset with the current values of the FSR rows and the frame rate rows.
@@ -1204,6 +1213,205 @@ index 0000000000000000000000000000000000000000..b2fc328add7a9d4df11f6117d23cce9b
 +    [DllImport("kernel32.dll", SetLastError = true)]
 +    [return: MarshalAs(UnmanagedType.Bool)]
 +    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
++}
+diff --git a/Mod/Game/SteamMachinePreset.cs b/Mod/Game/SteamMachinePreset.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbf32811678ec6d1085c1fc52abc61ed5e7e1e2e
+--- /dev/null
++++ b/Mod/Game/SteamMachinePreset.cs
+@@ -0,0 +1,193 @@
++using HarmonyLib;
++using Kingmaker.Localization;
++using Kingmaker.Settings;
++using Kingmaker.Settings.Graphics;
++using Kingmaker.UI.Models.SettingsUI;
++using Kingmaker.UI.Models.SettingsUI.SettingAssets.Dropdowns;
++using Kingmaker.UI.Models.SettingsUI.UISettingsSheet;
++using System;
++using System.Collections.Generic;
++using System.Reflection;
++using UnityEngine;
++
++namespace EnhancedGraphics.Game;
++
++// The "Steam Machine" graphics quality preset: the values of docs/settings.md for a Steam Machine on a 4K TV at 30 fps.
++// The mod adds it to the "Graphics quality" list of the game, after "Steam Deck".
++// This preset sets all the rows, also vertical sync, the frame rate limit and the FSR rows.
++// The other presets keep the current values of these rows (see Presets).
++//
++// The game saves the preset as the text "100" in general_settings.json. The game reads this text without the mod
++// too. Then it does not find the preset, writes an error to its log and keeps the saved values.
++// uninstall.sh puts back the preset from before the install.
++[HarmonyPatch]
++internal static class SteamMachinePreset {
++    // Not a value of the game. A large number, thus a new value of the game cannot be the same.
++    public const QualityPresetOption Value = (QualityPresetOption)100;
++
++    // Keep these values the same as install/game-settings.ini.
++    private static GraphicsPreset Make(GraphicsPreset ultra) {
++        var preset = (GraphicsPreset)CloneMethod.Invoke(ultra, null);
++        preset.GraphicsQuality = Value;
++        preset.VSyncMode = VSyncModeOptions.EverySecondFrame;
++        preset.FrameRateLimitEnabled = false;
++        preset.UpscalerMode = UpscalerMode.Fsr;
++        preset.FsrMode = FsrMode.Balanced;
++        preset.FsrSharpness = 0.99f;
++        preset.TexturesQuality = QualityOption.High;
++        preset.ShadowsQuality = QualityOptionDisactivatable.High;
++        preset.ShadowsUpdateFrequency = QualityOption.High;
++        preset.SSAOQuality = QualityOptionDisactivatable.High;
++        preset.SSRQuality = QualityOptionDisactivatable.Medium;
++        preset.ReflectionProbes = true;
++        preset.DepthOfField = true;
++        preset.Bloom = true;
++        preset.VolumetricLightingQuality = QualityOption.High;
++        preset.ParticleSystemsLightingEnabled = true;
++        preset.ParticleSystemsShadowsEnabled = true;
++        preset.FilmGrainEnabled = false;
++        preset.CrowdQuality = CrowdQualityOptions.Dense;
++        preset.FootprintsMode = FootprintsMode.All;
++        preset.AntialiasingMode = AntialiasingMode.TAA;
++        preset.AntialiasingQuality = QualityOption.High;
++        return preset;
++    }
++
++    public static bool Is(GraphicsPreset preset) => preset != null && preset.GraphicsQuality == Value;
++
++    // Call when the settings of the game are ready (see Presets.Update).
++    // Adds the preset to the list of the game. Each start, the game applies the saved preset. It cannot find the
++    // Steam Machine preset, because it starts before the mods. Thus the mod applies this preset here.
++    public static void Start() {
++        if (SettingsController.Instance.GraphicsPresetsController?.m_Implementation is not
++            GraphicsPresetsController.DefaultImplementation implementation) {
++            return;
++        }
++
++        if (implementation.m_Presets.ContainsKey(Value) ||
++            !implementation.m_Presets.TryGetValue(QualityPresetOption.Ultra, out GraphicsPreset ultra)) {
++            return;
++        }
++
++        _implementation = implementation;
++        _preset = Make(ultra);
++        implementation.m_Presets[Value] = _preset;
++
++        if (SettingsRoot.Graphics.GraphicsQuality.GetValue() == Value) {
++            implementation.SetTempValuesFromPreset(_preset);
++            SettingsController.Instance.ConfirmAllTempValues();
++            SettingsController.Instance.SaveAll();
++        }
++
++        // The game checks the preset again when a row changes. The FSR version row is a row of the mod.
++        if (FsrSettings.Version is { } version) {
++            version.OnTempValueChanged += _ => implementation.TryCorrectGraphicsQuality();
++        }
++    }
++
++    // The player selected this preset. The mod also sets its own row: FSR version is FSR 3.1.
++    public static void Applied() {
++        FsrSettings.Version?.SetTempValue(FsrVersion.Fsr31);
++    }
++
++    // The FSR version row is not a row of the game. Steam Machine also needs FSR 3.1.
++    public static bool FsrVersionMatches() =>
++        (FsrSettings.Version?.GetTempValue() ?? FsrVersion.Fsr31) == FsrVersion.Fsr31;
++
++    [HarmonyPostfix]
++    [HarmonyPatch(typeof(GraphicsPresetsController.DefaultImplementation),
++        nameof(GraphicsPresetsController.DefaultImplementation.AreTempValuesMatchesPreset))]
++    private static void AreTempValuesMatchesPreset(GraphicsPreset preset, ref bool __result) {
++        if (__result && Is(preset) && !FsrVersionMatches()) {
++            __result = false;
++        }
++    }
++
++    // The "Graphics quality" list of the menu. The game makes the list from the values of its enum, in order:
++    // Custom, Low, Medium, High, Ultra, Steam Deck, Switch 2. The menu shows the first 6. The mod adds
++    // "Steam Machine" at the end of the texts, and the index of that text selects this preset.
++    private const string NameKey = "enhancedgraphics.quality.steam-machine";
++
++    [HarmonyPostfix]
++    [HarmonyPatch(typeof(UIGraphicsSettings), nameof(UIGraphicsSettings.LinkToSettings))]
++    private static void UIGraphicsSettings_LinkToSettings(UIGraphicsSettings __instance) {
++        AddToMenu(__instance);
++    }
++
++    // The game calls this method when the settings window opens. The game can link the menu before the mod
++    // starts, thus the mod also adds the text here.
++    [HarmonyPostfix]
++    [HarmonyPatch(typeof(UIGraphicsSettings), nameof(UIGraphicsSettings.UpdateInteractable))]
++    private static void UIGraphicsSettings_UpdateInteractable(UIGraphicsSettings __instance) {
++        AddToMenu(__instance);
++    }
++
++    private static void AddToMenu(UIGraphicsSettings ui) {
++        UISettingsEntityDropdownGraphicsPreset row = ui?.GraphicsQuality;
++        if (row == null || _implementation == null) {
++            return;
++        }
++
++        PutText();
++        if (!_localeHandlerAdded) {
++            LocalizationManager.Instance.LocaleChanged += _ => PutText();
++            _localeHandlerAdded = true;
++        }
++
++        int index = Array.FindIndex(row.values, v => v?.Key == NameKey);
++        if (index >= 0) {
++            _index = index;
++            return;
++        }
++
++        var values = new List<LocalizedString>(row.values) { new LocalizedString { Key = NameKey } };
++        _index = values.Count - 1;
++        row.values = [.. values];
++        row.m_CashedLocalizedValues = null;
++    }
++
++    private static void PutText() {
++        // The name of the device. It is the same in all languages.
++        LocalizationManager.Instance.CurrentPack?.PutString(NameKey, "Steam Machine");
++    }
++
++    [HarmonyPrefix]
++    [HarmonyPatch(typeof(UISettingsEntityDropdownEnum<QualityPresetOption>), nameof(UISettingsEntityDropdownEnum<QualityPresetOption>.GetIndexTempValue))]
++    private static bool GetIndexTempValue(UISettingsEntityDropdownEnum<QualityPresetOption> __instance, ref int __result) {
++        if (_index < 0 || __instance is not UISettingsEntityDropdownGraphicsPreset || __instance.GetTempValue() != Value) {
++            return true;
++        }
++
++        __result = _index;
++        return false;
++    }
++
++    [HarmonyPrefix]
++    [HarmonyPatch(typeof(UISettingsEntityDropdownEnum<QualityPresetOption>), nameof(UISettingsEntityDropdownEnum<QualityPresetOption>.SetIndexTempValue))]
++    private static bool SetIndexTempValue(UISettingsEntityDropdownEnum<QualityPresetOption> __instance, int value) {
++        if (_index < 0 || value != _index || __instance is not UISettingsEntityDropdownGraphicsPreset) {
++            return true;
++        }
++
++        __instance.SetTempValue(Value);
++        return false;
++    }
++
++    [HarmonyPrefix]
++    [HarmonyPatch(typeof(UISettingsEntityDropdownEnum<QualityPresetOption>), nameof(UISettingsEntityDropdownEnum<QualityPresetOption>.SetIndexValueAndConfirm))]
++    private static bool SetIndexValueAndConfirm(UISettingsEntityDropdownEnum<QualityPresetOption> __instance, int value) {
++        if (_index < 0 || value != _index || __instance is not UISettingsEntityDropdownGraphicsPreset) {
++            return true;
++        }
++
++        __instance.SetValueAndConfirm(Value);
++        return false;
++    }
++
++    private static readonly MethodInfo CloneMethod = AccessTools.Method(typeof(object), "MemberwiseClone");
++
++    private static GraphicsPresetsController.DefaultImplementation _implementation;
++    private static GraphicsPreset _preset;
++    private static int _index = -1;
++    private static bool _localeHandlerAdded;
 +}
 diff --git a/Mod/Main.cs b/Mod/Main.cs
 index a5c213ba451aadaa255aba8253f08b61843a0e64..ac771801985374de65722c5a117144a72e089aa2 100644

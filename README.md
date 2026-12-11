@@ -4,8 +4,8 @@ This project lets you play Warhammer 40,000: Rogue Trader at 3840x2160 on a Stea
 The game renders at a lower resolution. FSR 3.1 makes the 3840x2160 image.
 The FSR rows in the graphics menu of the game control the upscaler.
 
-With the recommended settings (the Ultra preset with Medium reflections, FSR 3.1 Balanced, vertical sync on
-every second frame), the game runs at a stable 30 fps. In the heaviest scenes that we tested,
+With the Steam Machine preset of the mod (the Ultra preset with Medium reflections, FSR 3.1 Balanced, vertical
+sync on every second frame), the game runs at a stable 30 fps. In the heaviest scenes that we tested,
 the GPU needs 27.3 ms of the 33.3 ms of each frame.
 Measured on a Steam Machine (AMD RDNA3, 8 GB), SteamOS, Proton. For the details, see [docs/settings.md](docs/settings.md).
 
