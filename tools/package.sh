@@ -4,14 +4,14 @@
 # Usage: tools/package.sh <native DLL>
 #   <native DLL>  EnhancedGraphics_Native.dll from the EnhancedGraphics_Native artifact of the build workflow.
 #
-# Run tools/build-managed.sh first. The output is out/rogue-trader-steam-machine.tar.gz.
+# Run tools/build-managed.sh first. The output is out/rogue-trader-steam-machine-4k.tar.gz.
 # The package has the same folders as this repository: the scripts are in install/,
 # and the mod is in install/mod/EnhancedGraphics/.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANAGED="$ROOT/out/EnhancedGraphics"
-NAME=rogue-trader-steam-machine
+NAME=rogue-trader-steam-machine-4k
 
 if [ $# -ne 1 ]; then
   sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2

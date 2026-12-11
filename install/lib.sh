@@ -5,7 +5,7 @@
 
 APP_ID=2186680
 GAME_NAME="Warhammer 40,000 Rogue Trader"
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/rogue-trader-steam-machine"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/rogue-trader-steam-machine-4k"
 
 die() {
   echo "Error: $*" >&2
@@ -41,7 +41,7 @@ find_game_dirs() {
   DATA_DIR="$RT_DATA_DIR"
   MOD_DIR="$DATA_DIR/UnityModManager/EnhancedGraphics"
   # The install keeps its records in the game folder: the list of files and the backups.
-  STATE_DIR="$GAME_DIR/.rogue-trader-steam-machine"
+  STATE_DIR="$GAME_DIR/.rogue-trader-steam-machine-4k"
   MANIFEST="$STATE_DIR/files"
 }
 

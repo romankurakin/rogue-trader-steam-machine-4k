@@ -9,18 +9,26 @@ every second frame), the game runs at a stable 30 fps. In the heaviest scenes th
 the GPU needs 27.3 ms of the 33.3 ms of each frame.
 Measured on a Steam Machine (AMD RDNA3, 8 GB), SteamOS, Proton. For the details, see [docs/settings.md](docs/settings.md).
 
+## Why 4K
+
+This project is for a 4K TV. At 3840x2160, the GPU is too slow to render the full image at 30 fps:
+in combat, each frame needs 50.9 ms, but 30 fps gives only 33.3 ms. Thus an upscaler is necessary.
+
+At 1920x1080, you do not need this project. FSR 3.1 Performance renders at 1920x1080 and also makes
+the 3840x2160 image, and it needs only 22.7 ms in combat.
+
 ## How it works
 
 ```
 Rogue Trader (Direct3D 11, Proton, DXVK)
-  -> EnhancedGraphics mod: renders at the FSR mode resolution and gives color, depth, motion vectors and jitter
-     to the DLSS API
+  -> EnhancedGraphics mod: renders at the FSR mode resolution and gives color, depth, motion vectors, jitter
+     and a cloth mask to the DLSS API
      -> OptiScaler (dxgi.dll): catches the DLSS calls and runs FSR 3.1 for Direct3D 11
         -> 3840x2160 frame
 ```
 
-The mod uses the DLSS API of NVIDIA, but no NVIDIA GPU is necessary.
-OptiScaler replaces DLSS with FSR 3.1. The NVIDIA files have these functions:
+The mod uses the DLSS API of NVIDIA. On AMD GPUs, OptiScaler catches these calls and runs FSR 3.1.
+The NVIDIA files have these functions:
 
 - The build uses the headers and libraries of the NVIDIA DLSS SDK. They define the API.
 - The game folder must have the NVIDIA DLSS runtime as `nvngx.dll`. Without this file, the NGX start fails before
@@ -32,11 +40,13 @@ OptiScaler replaces DLSS with FSR 3.1. The NVIDIA files have these functions:
 |---|---|
 | `mod/` | The pinned upstream version of the EnhancedGraphics mod and one patch with all our changes. |
 | `install/` | Scripts for the Steam Machine: install and remove the mod, OptiScaler and the NVIDIA runtime. |
-| `tools/` | Scripts for a computer: get the mod source, build the C# part, make the patch. |
-| `docs/` | Settings, fixes and test procedures. |
+| `tools/` | Scripts for a computer: get the mod source, build the C# part, make the patch and the release package. |
+| `docs/` | Settings, measurements and fixes. |
 
-This repository does not contain binary files or code from other projects.
-The scripts download each dependency from its official source and check its SHA-256.
+This repository does not contain binary files. The patch contains parts of the source of the upstream mod
+(see [License](#license)).
+The install script downloads OptiScaler and the NVIDIA runtime from their official sources and checks their SHA-256.
+The build scripts get the upstream mod and the NVIDIA DLSS SDK at pinned git commits.
 
 ## Install
 
@@ -55,6 +65,7 @@ On the Steam Machine:
 5. Start the game.
 
 To remove all changes, close the game and run `install/uninstall.sh`. It also puts back your graphics settings.
+The download cache (`~/.cache/rogue-trader-steam-machine-4k`) and the Steam launch option stay. You can remove them.
 
 For the recommended game and Steam settings and the measurements, see [docs/settings.md](docs/settings.md).
 
@@ -80,7 +91,7 @@ To build the C# part:
 The output is in `out/EnhancedGraphics/`.
 
 To make the release package, run `tools/package.sh <path to EnhancedGraphics_Native.dll>`.
-The output is `out/rogue-trader-steam-machine.tar.gz`.
+The output is `out/rogue-trader-steam-machine-4k.tar.gz`.
 
 To change the mod:
 
@@ -94,13 +105,28 @@ See [docs/fixes.md](docs/fixes.md).
 
 ## License
 
-The files in this repository have the MIT license. See [LICENSE](LICENSE).
+Our own files have the MIT license (see [LICENSE](LICENSE)): the scripts in `install/` and `tools/`,
+the CI workflow and the documents.
 
-The upstream EnhancedGraphics mod has no license. This repository does not contain its source code.
-`tools/mod-checkout.sh` downloads the source from the upstream repository.
-The release package has a build of the upstream mod with the patch of this repository.
-OptiScaler has the GPL-3.0 license. The NVIDIA DLSS SDK and runtime have the NVIDIA RTX SDK license.
-The install script downloads these files from their official sources.
+The EnhancedGraphics mod is the work of other authors:
+
+- The original mod: Seamato (cstamford on GitHub).
+  [GitHub](https://github.com/cstamford/RogueTrader_DLSS),
+  [Nexus Mods](https://www.nexusmods.com/warhammer40kroguetrader/mods/184).
+- The continuation that this project uses: BradyBrenot.
+  [GitHub](https://github.com/BradyBrenot/RogueTrader_DLSS),
+  [Nexus Mods](https://www.nexusmods.com/warhammer40kroguetrader/mods/447).
+
+The repositories of the mod have no license file. On Nexus Mods, the authors give these terms: you can share and
+change the mod, but you must not get money from it. `mod/patches/enhancedgraphics.patch` contains parts of the
+source of the mod and our changes to it. The patch and each build of the mod (for example, the release package)
+have the terms of the mod authors, not the MIT license. Do not sell them, and do not use them to get money.
+
+This repository does not contain NVIDIA software. The CI build downloads the NVIDIA DLSS SDK from NVIDIA.
+The install script downloads the DLSS runtime (`nvngx_dlss.dll`) from the official NVIDIA repository to your
+computer. The NVIDIA RTX SDK license applies to these files, not the license of this project.
+The support for GPUs from other companies comes from OptiScaler, a different project with the GPL-3.0 license.
 
 Warhammer 40,000: Rogue Trader is a product of Owlcat Games. This project has no relation to Owlcat Games,
-Games Workshop, NVIDIA, AMD or the OptiScaler team.
+Games Workshop, NVIDIA, AMD or the OptiScaler team, and they do not endorse it. NVIDIA and DLSS are trademarks
+of NVIDIA Corporation. AMD and FSR are trademarks of Advanced Micro Devices, Inc.

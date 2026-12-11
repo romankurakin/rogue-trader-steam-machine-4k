@@ -1,6 +1,7 @@
 # Fixes in the mod
 
-This project changes the EnhancedGraphics mod v2.2 (the upstream commit is in `mod/upstream.env`).
+This project changes the EnhancedGraphics mod v2.2, the version on Nexus Mods (the upstream commit is in
+`mod/upstream.env`). The `Info.json` file of that source has the version number 2.1.0.
 All the changes are in `mod/patches/enhancedgraphics.patch`. This page tells what each change does and why.
 
 ## Rendering (C# part)
@@ -14,8 +15,9 @@ All the changes are in `mod/patches/enhancedgraphics.patch`. This page tells wha
   chandelier on the bridge) read the wrong depth.
 - **Camera setup after TAA.** The mod adds this pass when it is missing. Before, the check was always true,
   and the pass was never added.
-- **Other cameras.** Only the upscaled main camera changes the size of the shared textures.
-  Before, other cameras (for example, portraits) changed the size too.
+- **Other cameras.** Only the main camera makes the shared upscale texture and sets its size. It does this in all
+  frames, also when the mod does not upscale. Before, other cameras (for example, the character preview in the
+  inventory) changed its size too, and the GPU memory was allocated again in each frame.
 - **Veil and psychic effects.** The temporary texture of these effects has the display resolution.
   Before, it had the render resolution, and the effects made the frame blurry.
 - **First frame of a camera.** On a new camera buffer, the previous view-projection matrix is the current one.
@@ -25,13 +27,10 @@ All the changes are in `mod/patches/enhancedgraphics.patch`. This page tells wha
   but other shaders (the combat grid fill, soft particles, distortion) use it to read the depth at the render size.
   All these objects are in one draw list, so one value cannot be correct for all of them. Without the pass,
   particles look the same as with the FSR 1 of the game at the same render scale.
-- **Shared texture.** The mod makes the upscaled color texture in all frames of the main camera.
-  Before, if the upscale started while the game ran, the upscale pass used a handle that was not valid,
-  and the game crashed.
 - **Outlines.** When the mod does not upscale, the outline pass goes back to its position in the game queue.
 - **Viewport size.** The mod changes the viewport size only for the main camera and only when it upscales.
 - **Camera cuts.** The upscaler does not use the history of the previous frames after a camera change,
-  after a frame without the camera (for example, a loading screen), after a large camera jump or zoom,
+  after a frame without the camera (for example, a loading screen), after a large camera jump, turn or zoom,
   or after a frame without an upscale. Before, the old frames showed as ghosts after a cut.
 - **Fallback copy.** If the upscaler cannot run, the mod copies the frame without a color space change.
 - **Small window.** The jitter calculation does not divide by zero when the window size is 0x0.
@@ -39,7 +38,8 @@ All the changes are in `mod/patches/enhancedgraphics.patch`. This page tells wha
   (motion vector scale, jitter scale, flags, mip bias offset) are constants now. The Vanilla choice,
   the custom resolution and the debug options are gone. The graphics menu of the game controls the mod
   (see [Graphics menu](#graphics-menu)). If NGX fails, the mod uses the renderer of the game.
-- **Unload.** When you turn off the mod, it removes its frame callback.
+- **Unload.** In a debug build, the unload function also removes the frame callback. The release build cannot
+  unload the mod.
 
 ## Graphics menu
 
@@ -54,7 +54,7 @@ The other FSR rows of the game apply to both versions:
 
 The game saves the value as `settings.graphics.fsr-version` in `general_settings.json`.
 
-The graphics quality presets keep the current values of vertical sync, the frame rate limit,
+The graphics quality presets keep the current values of vertical sync, the frame rate limit, the upscaler,
 "FSR mode" and "FSR sharpness". Before, the Ultra preset set FSR mode to Off and vertical sync to Every frame.
 The game shows the name of the preset when only these rows are different from the preset.
 The game applies the saved preset each time that it starts, before it loads the mods.
@@ -100,8 +100,8 @@ of its history.
 - **Status.** The DLL tells the C# part if NGX is ready, failed or did not start.
   If NGX fails, the mod uses the renderer of the game. Before, the C# part used a guess.
 - **Frame packets.** For each frame, the DLL keeps the textures and the settings in a packet with a number.
-  The render thread runs the packet with that number. Before, the render thread used the textures of the last call,
-  which can be from a different frame.
+  The render thread runs the packet with that number. Before, the DLL kept only one waiting call and ignored the
+  calls that came while it waited. Thus the render thread could use the textures of a different frame.
 - **Feature on the render thread.** The DLL makes the upscaler feature on the render thread.
   A new feature starts with an empty history.
 - **NaN filter.** Before the upscale, a compute shader makes a pixel with NaN or infinite values black and limits
