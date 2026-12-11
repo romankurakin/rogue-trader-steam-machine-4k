@@ -25,7 +25,7 @@ It has the values of the Ultra preset, with these changes:
 | Frame rate limit | Off | Vertical sync limits the frame rate. |
 | FSR version | FSR 3.1 | The mod adds this row. FSR 3.1 uses the data of many frames, thus edges flicker less than with FSR 1. |
 | FSR mode | Balanced | The mod renders at 2258x1270. In combat, the GPU needs 27.3 ms of the 33.3 ms of each frame. Quality needs 31.7 ms and Ultra quality 38.8 ms (see [Measurements](#measurements)). |
-| FSR sharpness | 0.99 | The sharpness after the upscale. It applies to FSR 3.1 and FSR 1. 0.99 is the nearest to native 3840x2160 (see [FSR sharpness](#fsr-sharpness)). |
+| FSR sharpness | 0.98 | The sharpness after the upscale. It applies to FSR 3.1 and FSR 1. From 0.97 to 1.00, the image is the nearest to native 3840x2160, and the tests find no difference between these values (see [FSR sharpness](#fsr-sharpness)). |
 | Reflections | Medium | In our tests, this setting had the largest effect on the frame rate. Medium keeps a margin for 30 fps. |
 
 With FSR 3.1, the antialiasing rows are not available, because FSR 3.1 does the antialiasing.
@@ -233,12 +233,16 @@ values are a little too high for the high values. The tests use one scene.
 
 #### Result
 
-We use 0.99:
+We use 0.98:
 
-- In a still scene, 0.99 and 1.00 are the nearest to native. FLIP gives the same value for them
-  (0.0537 and 0.0536 on the monitor, 0.0501 and 0.0499 on the TV), less than the random error of the test.
-- At 0.99, the checkerboard pattern is less strong than at 1.00 (103% and 107% of native).
-- In motion, a higher value gives back more detail than it adds shimmer. Thus a lower value is not better.
+- From 0.97 to 1.00, the fine detail is 97% to 101% of native. FLIP gives 0.0549, 0.0542, 0.0537 and 0.0536
+  on the monitor, and 0.0517, 0.0509, 0.0501 and 0.0499 on the TV. These differences are smaller than the
+  random error between two tests: native compared with native gave 0.0104 in one test and 0.0114 in the other.
+  Thus you do not see a difference between these values.
+- 0.98 sharpens a little less than 0.99 and 1.00. This keeps a margin against halos in scenes that we did not
+  test. At 1.00, the checkerboard pattern is stronger (107% of native, 103% at 0.98).
+- In motion, a higher value gives back more detail than it adds shimmer. Thus a value much lower than 0.98 is
+  not better. The motion tests used 0.70, 0.85 and 1.00. 0.98 is near 1.00.
 
 The upscaler needs 3.2 ms at 0 and 3.7 ms at all values above 0, because the same shader runs.
 At 30 fps, the value has no effect on the frame rate.

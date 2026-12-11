@@ -1216,7 +1216,7 @@ index 0000000000000000000000000000000000000000..b2fc328add7a9d4df11f6117d23cce9b
 +}
 diff --git a/Mod/Game/SteamMachinePreset.cs b/Mod/Game/SteamMachinePreset.cs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fbf32811678ec6d1085c1fc52abc61ed5e7e1e2e
+index 0000000000000000000000000000000000000000..f986e0ccb257c46936f6aa5530674f364c2f0dc5
 --- /dev/null
 +++ b/Mod/Game/SteamMachinePreset.cs
 @@ -0,0 +1,193 @@
@@ -1255,7 +1255,7 @@ index 0000000000000000000000000000000000000000..fbf32811678ec6d1085c1fc52abc61ed
 +        preset.FrameRateLimitEnabled = false;
 +        preset.UpscalerMode = UpscalerMode.Fsr;
 +        preset.FsrMode = FsrMode.Balanced;
-+        preset.FsrSharpness = 0.99f;
++        preset.FsrSharpness = 0.98f;
 +        preset.TexturesQuality = QualityOption.High;
 +        preset.ShadowsQuality = QualityOptionDisactivatable.High;
 +        preset.ShadowsUpdateFrequency = QualityOption.High;
