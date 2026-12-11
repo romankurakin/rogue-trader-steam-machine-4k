@@ -24,7 +24,7 @@ The values are the values of the Ultra preset, with these changes:
 | Frame rate limit | Off | Vertical sync limits the frame rate. |
 | FSR version | FSR 3.1 | The mod adds this row. FSR 3.1 uses the data of many frames, thus edges flicker less than with FSR 1. |
 | FSR mode | Balanced | The mod renders at 2258x1270. In combat, the GPU needs 27.3 ms of the 33.3 ms of each frame. Quality needs 31.7 ms and Ultra quality 38.8 ms (see [Measurements](#measurements)). |
-| FSR sharpness | 0.70 | The sharpness after the upscale. It applies to FSR 3.1 and FSR 1. 0.70 is the nearest to native 3840x2160 (see [FSR sharpness](#fsr-sharpness)). |
+| FSR sharpness | 0.99 | The sharpness after the upscale. It applies to FSR 3.1 and FSR 1. 0.99 is the nearest to native 3840x2160 (see [FSR sharpness](#fsr-sharpness)). |
 | Reflections | Medium | In our tests, this setting had the largest effect on the frame rate. Medium keeps a margin for 30 fps. |
 
 With FSR 3.1, the antialiasing rows are not available, because FSR 3.1 does the antialiasing.
@@ -49,7 +49,8 @@ All tests use the same values:
 - Steam Machine (AMD RDNA3, 8 GB), SteamOS, output 3840x2160 to a 60 Hz TV without VRR.
   Gamescope does not allow tearing.
 - Game 1.7.1.2308 with the settings of this page. Only the values in the tables change.
-  FSR sharpness was 0.65. All values above 0 have the same cost (see [FSR sharpness](#fsr-sharpness)).
+  FSR sharpness was 0.65, and the game also sharpened the frame (see [One sharpening](#one-sharpening)).
+  All values above 0 have the same cost (see [FSR sharpness](#fsr-sharpness)).
 - Two scenes from saves, with the camera of the save and no input:
   - Bridge of the voidship, game paused. All frames are the same.
   - Combat in the Machine Cathedral, turn of the player. The game waits for input.
@@ -118,28 +119,74 @@ synchronize the frames with the refreshes of the TV.
 ### FSR sharpness
 
 Bridge of the voidship, game paused, FSR 3.1 Balanced. For each value, we compared 8 frames with native 3840x2160
-(FSR off), in 4 areas of the image. Fine detail is the mean local contrast. Flicker is the change of each pixel
-between the 8 frames. Similarity is the SSIM with the native image.
+(FSR off), in 4 areas of the image:
 
-| Value | Fine detail, compared with native | Flicker, compared with native | Similarity (SSIM) |
-|---|---|---|---|
-| 0.50 | 78% | 83% | 0.9500 |
-| 0.55 | 81% | 84% | 0.9513 |
-| 0.60 | 85% | 87% | 0.9525 |
-| 0.65 | 91% | 89% | 0.9533 |
-| 0.70 | 97% | 95% | 0.9537 |
-| 0.75 | 105% | 99% | 0.9532 |
-| 0.80 | 115% | 106% | 0.9514 |
+- Fine detail is the mean local contrast.
+- Flicker is the change of each pixel between the 8 frames.
+- Checkerboard is the energy of the pattern that changes at each pixel. The game dithers some objects, for example
+  the candles, and the sharpening makes this pattern stronger.
+- Similarity is the SSIM with the native image.
 
-0.70 is the nearest to native: the similarity is the highest, and the fine detail and the flicker are a little
-lower than native. The sharpening amplifies the differences between adjacent pixels. Thus it also amplifies the
-checkerboard pattern on objects that the game dithers. Above 0.70, this pattern is stronger than native.
+Only FSR 3.1 sharpens the frame (see [One sharpening](#one-sharpening)). We did two tests. The first test used
+steps of 0.05 and 0.10. The second test used steps of 0.01 and 0.02 near 1.00. Each part of a test has its own
+native frames, thus compare the values in the same table only.
 
-In an earlier test of the same scene, 0 gave 55% fine detail (a soft image). The default 0.92 of the game gave
-159% (a strong checkerboard pattern). 0.92 is the default of Unity for FSR 1, which has a different scale.
+First test:
+
+| Value | Fine detail, compared with native | Flicker, compared with native | Checkerboard, compared with native | Similarity (SSIM) |
+|---|---|---|---|---|
+| 0 | 52% | 67% | 48% | 0.9302 |
+| 0.50 | 65% | 70% | 67% | 0.9426 |
+| 0.60 | 68% | 71% | 70% | 0.9448 |
+| 0.70 | 72% | 71% | 77% | 0.9472 |
+| 0.80 | 78% | 73% | 84% | 0.9497 |
+| 0.85 | 82% | 75% | 88% | 0.9509 |
+| 0.90 | 87% | 74% | 92% | 0.9516 |
+| 0.95 | 93% | 79% | 99% | 0.9523 |
+| 1.00 | 101% | 78% | 107% | 0.9520 |
+
+Second test (0.97 and 0.98 have their own native frames):
+
+| Value | Fine detail, compared with native | Flicker, compared with native | Checkerboard, compared with native | Similarity (SSIM) |
+|---|---|---|---|---|
+| 0.92 | 89% | 75% | 94% | 0.9522 |
+| 0.94 | 92% | 77% | 94% | 0.9522 |
+| 0.96 | 95% | 77% | 99% | 0.9520 |
+| 0.97 | 97% | 78% | 102% | 0.9524 |
+| 0.98 | 98% | 79% | 103% | 0.9524 |
+| 0.99 | 99% | 78% | 103% | 0.9522 |
+| 1.00 | 101% | 81% | 107% | 0.9521 |
+
+0.99 is the nearest to native: the fine detail is almost the same as native, and the flicker is lower.
+At 1.00, the fine detail is also near native, but the checkerboard pattern is stronger.
+From 0.92 to 1.00, the similarity changes by less than 0.0005. Below 0.90, the image is softer than native.
+In the two tests, 1.00 gave 101% fine detail.
 
 The upscaler needs 3.2 ms at 0 and 3.7 ms at all values above 0, because the same shader runs.
 At 30 fps, the value has no effect on the frame rate.
+
+#### One sharpening
+
+The game sharpens the frame in its last copy to the screen. This sharpening is part of FSR 1 in the game, and it
+uses the value of "FSR sharpness". With FSR 1, the game still does this sharpening.
+The upstream mod sent 0 to FSR 3.1, thus only the game sharpened the frame.
+The first version of this project sent "FSR sharpness" to FSR 3.1 too. Thus the frame got sharpened two times
+with the same value. With two sharpenings, the tests found 0.72 the nearest to native.
+
+Now the mod stops the sharpening of the game when it upscales, and only FSR 3.1 sharpens the frame. The image at
+0.99 now is almost the same as the image at 0.72 before. In the same scene, 0.72 with two sharpenings gave 100% fine
+detail, 78% flicker and a similarity of 0.9521. With one sharpening, 0.70 gives 72% fine detail.
+One sharpening by FSR 3.1 is better for these reasons:
+
+- FSR 3.1 sharpens before the post-processing. Thus the hover outline, the bloom and the effects after the
+  upscale do not get sharper edges.
+- The sharpening of FSR 3.1 has a noise filter: where one pixel is different from all the pixels around it,
+  the sharpening is weaker. In our tests, the checkerboard pattern near native fine detail did not become
+  stronger: 103% to 107% now, 105% before.
+- At 0, the image has no sharpening. Before, the sharpening of the game was never off.
+
+We did not measure the time of the sharpening of the game. It is a part of the last copy, which the game
+does in all cases.
 
 ## OptiScaler: Insert
 

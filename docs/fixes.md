@@ -27,7 +27,17 @@ All the changes are in `mod/patches/enhancedgraphics.patch`. This page tells wha
   but other shaders (the combat grid fill, soft particles, distortion) use it to read the depth at the render size.
   All these objects are in one draw list, so one value cannot be correct for all of them. Without the pass,
   particles look the same as with the FSR 1 of the game at the same render scale.
-- **Outlines.** When the mod does not upscale, the outline pass goes back to its position in the game queue.
+- **Outlines.** The outline pass (for example, the green outline when the mouse is on a character) stays at its
+  position in the game queue, after the upscale. Its textures have the display resolution, thus the outline is
+  1 pixel wide, the same as without the upscale. The upstream mod moved the pass before the upscale, because the
+  outline was not stable after the upscale. The likely cause was the jitter: the pass used the jittered camera matrices.
+  Now the camera setup after TAA (see above) removes the jitter before the pass. Before the upscale, the outline
+  was 2 to 3 pixels wide and soft. If the game compares the outline with the depth of the scene, the pass stays
+  before the upscale, because that depth has the render resolution. When the mod does not upscale, the outline
+  pass goes back to its position in the game queue.
+- **Sharpening.** When the mod upscales, the last copy of the game to the screen does not sharpen the frame.
+  FSR 3.1 already sharpens it with the value of "FSR sharpness". Before, the frame got sharpened two times
+  (see [One sharpening](settings.md#one-sharpening)).
 - **Viewport size.** The mod changes the viewport size only for the main camera and only when it upscales.
 - **Camera cuts.** The upscaler does not use the history of the previous frames after a camera change,
   after a frame without the camera (for example, a loading screen), after a large camera jump, turn or zoom,
@@ -49,6 +59,7 @@ The other FSR rows of the game apply to both versions:
 - "FSR mode" selects the preset of FSR 3.1: Performance, Balanced, Quality or Ultra quality. When it is Off,
   the game renders at the display resolution and the mod does not upscale.
 - "FSR sharpness" goes to FSR 3.1 as its sharpness value. Before, the mod sent 0, and FSR 3.1 did not sharpen.
+  Only the game sharpened the frame, in its last copy to the screen. Now only FSR 3.1 sharpens the frame.
 - With FSR 3.1, the antialiasing rows are not available, because FSR 3.1 does the antialiasing.
 - With FSR 1, or when FSR 3.1 cannot start, the game uses its own renderer.
 
