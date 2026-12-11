@@ -36,8 +36,9 @@ All the changes are in `mod/patches/enhancedgraphics.patch`. This page tells wha
   before the upscale, because that depth has the render resolution. When the mod does not upscale, the outline
   pass goes back to its position in the game queue.
 - **Sharpening.** When the mod upscales, the last copy of the game to the screen does not sharpen the frame.
-  FSR 3.1 already sharpens it with the value of "FSR sharpness". Before, the frame got sharpened two times
-  (see [One sharpening](settings.md#one-sharpening)).
+  FSR 3.1 already sharpens it with the value of "FSR sharpness". In the upstream mod, only the game sharpened
+  the frame, because the mod sent 0 to FSR 3.1. The first version of this project sent the value to FSR 3.1 too,
+  and the frame got sharpened two times (see [One sharpening](settings.md#one-sharpening)).
 - **Viewport size.** The mod changes the viewport size only for the main camera and only when it upscales.
 - **Camera cuts.** The upscaler does not use the history of the previous frames after a camera change,
   after a frame without the camera (for example, a loading screen), after a large camera jump, turn or zoom,

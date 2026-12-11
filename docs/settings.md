@@ -48,7 +48,7 @@ Push Ctrl+F10 to see the status of the mod: the upscaler and the render resoluti
 
 All tests use the same values:
 
-- Steam Machine (AMD RDNA3, 8 GB), SteamOS, output 3840x2160 to a 60 Hz TV without VRR.
+- Steam Machine (AMD RDNA3, 8 GB), SteamOS, output 3840x2160 to a 60 Hz 4K display without VRR.
   Gamescope does not allow tearing.
 - Game 1.7.1.2308 with the settings of this page. Only the values in the tables change.
   FSR sharpness was 0.65, and the game also sharpened the frame (see [One sharpening](#one-sharpening)).

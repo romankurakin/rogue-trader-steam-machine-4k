@@ -57,9 +57,12 @@ Before you start:
 
 On the Steam Machine:
 
-1. Get a release package, or make one (see [Build](#build)). Extract it.
+1. Download `rogue-trader-steam-machine-4k.tar.gz` from
+   [Releases](https://github.com/romankurakin/rogue-trader-steam-machine-4k/releases), or make the package
+   (see [Build](#build)). Extract it.
 2. Close the game.
-3. Run `install/install.sh`. It also writes the recommended graphics settings of the game.
+3. Run `install/install.sh`. It also selects the graphics quality "Steam Machine", the preset of the mod with
+   the recommended settings.
 4. In Steam, open Rogue Trader > Properties > General > Launch Options. Type:
    `WINEDLLOVERRIDES="dxgi=n,b" %command%`
 5. Start the game.
