@@ -37,4 +37,4 @@ if [ -f "$STATE_DIR/game-settings.json" ] && [ -f "$settings" ]; then
 fi
 
 rm -rf "$STATE_DIR"
-echo "The mod is removed. You can keep the launch option: without dxgi.dll it has no effect."
+echo "The mod is removed."

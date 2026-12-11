@@ -63,12 +63,15 @@ On the Steam Machine:
 2. Close the game.
 3. Run `install/install.sh`. It also selects the graphics quality "Steam Machine", the preset of the mod with
    the recommended settings.
-4. In Steam, open Rogue Trader > Properties > General > Launch Options. Type:
-   `WINEDLLOVERRIDES="dxgi=n,b" %command%`
-5. Start the game.
+4. Start the game.
+
+Keep the extracted folder. You need its `install/uninstall.sh` to remove the mod or to install a new version.
+
+You do not need a launch option in Steam. Proton uses the dxgi.dll of DXVK and sets dxgi to native. Wine loads
+a native DLL from the game folder first, thus the game loads the dxgi.dll of OptiScaler.
 
 To remove all changes, close the game and run `install/uninstall.sh`. It also puts back your graphics settings.
-The download cache (`~/.cache/rogue-trader-steam-machine-4k`) and the Steam launch option stay. You can remove them.
+The download cache (`~/.cache/rogue-trader-steam-machine-4k`) stays. You can remove it.
 
 For the recommended game and Steam settings and the measurements, see [docs/settings.md](docs/settings.md).
 

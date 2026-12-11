@@ -84,10 +84,8 @@ fi
 
 cat <<'EOF'
 
-The install is complete. Do these steps:
- 1. In Steam, open Rogue Trader > Properties > General > Launch Options. Type:
-      WINEDLLOVERRIDES="dxgi=n,b" %command%
- 2. Start the game. The graphics settings give 30 fps at 3840x2160 with FSR 3.1 Balanced.
-    To change the upscaler, use FSR version and FSR mode in Options > Graphics.
- 3. Push Ctrl+F10 to see the status of the mod. Push Insert to open the OptiScaler menu.
+The install is complete. Start the game.
+The graphics quality is "Steam Machine": 30 fps at 3840x2160 with FSR 3.1 Balanced.
+To change the upscaler, use FSR version and FSR mode in Options > Graphics.
+Push Ctrl+F10 to see the status of the mod. Push Insert to open the OptiScaler menu.
 EOF

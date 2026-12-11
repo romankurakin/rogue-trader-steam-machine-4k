@@ -1,7 +1,7 @@
 # Game and Steam settings
 
 These settings give 30 fps with equal frame times at 3840x2160 on a Steam Machine (AMD RDNA3, 8 GB)
-and a 60 Hz TV without VRR.
+and a 60 Hz 4K display without VRR.
 
 `install/install.sh` writes the game settings from `install/game-settings.ini` into `general_settings.json`.
 `install/uninstall.sh` puts back the values from before the install.
@@ -10,8 +10,10 @@ and a 60 Hz TV without VRR.
 
 | Setting | Value | Reason |
 |---|---|---|
-| Launch Options | `WINEDLLOVERRIDES="dxgi=n,b" %command%` | Proton loads the dxgi.dll of OptiScaler from the game folder. |
 | Frame rate limit (Performance menu) | No limit | The vertical sync of the game limits the frame rate to 30 fps. |
+
+No launch option is necessary. Proton loads the dxgi.dll of OptiScaler from the game folder
+(see [Install](../README.md#install)).
 
 ## Game: Options > Graphics
 
