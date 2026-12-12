@@ -690,7 +690,7 @@ index 49c886fe66dde0bab8f740a63803af13b4bb7a3b..26a5aa010c343d640fd04dc6a15e3d7b
 +    private static float _fieldOfView;
 +}
 diff --git a/Mod/Game/Patches.cs b/Mod/Game/Patches.cs
-index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..50a45e8ccd8729213ea03225dce83a11b54f23e8 100644
+index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..242b25d8ffd4a47245014d010ff93093160e04b7 100644
 --- a/Mod/Game/Patches.cs
 +++ b/Mod/Game/Patches.cs
 @@ -3,6 +3,9 @@ using Owlcat.Runtime.Visual.Waaagh;
@@ -1018,10 +1018,90 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..50a45e8ccd8729213ea03225dce83a11
  [HarmonyPatch]
  public static class PatchFullResolutionPostProcessing {
      [HarmonyTranspiler]
-@@ -190,6 +390,58 @@ public static class PatchFullResolutionPostProcessing {
+@@ -190,6 +390,138 @@ public static class PatchFullResolutionPostProcessing {
          } : current;
  }
  
++[HarmonyPatch]
++public static class PatchOverlayPostProcess {
++    // The UI camera is an overlay camera. It runs the post-process chain again on the full output image:
++    // StopNaN (it also changes the image to sRGB), the Uber pass (it changes the image back) and Daltonization.
++    // With the default display settings, the chain does not change the image, but each pass reads and writes the
++    // full 4K image. Do not record the chain when no volume setting can change the image.
++    [HarmonyPrefix]
++    [HarmonyPatch(typeof(PostProcessPass), nameof(PostProcessPass.RenderPostProcess))]
++    private static bool PostProcessPass_RenderPostProcess(PostProcessPass __instance, ref RenderingData renderingData) =>
++        !HasNoEffect(__instance, ref renderingData);
++
++    private static bool HasNoEffect(PostProcessPass pass, ref RenderingData renderingData) {
++        ref CameraData cameraData = ref renderingData.CameraData;
++        // Only the last camera of the stack: no camera reads its color buffer after it. A base camera needs StopNaN
++        // for its own image. The other camera settings add passes that change the image.
++        if (cameraData.RenderType != CameraRenderType.Overlay ||
++            cameraData.CameraResolveTargetBufferType != CameraResolveTargetType.Backbuffer ||
++            cameraData.Antialiasing != AntialiasingMode.None ||
++            cameraData.IsSSREnabled ||
++            (pass.ApplyNoiseBasedEffects && cameraData.IsDitheringEnabled) ||
++            renderingData.PostProcessingData.GradingMode != Owlcat.Runtime.Visual.Waaagh.PostProcess.ColorGradingMode.LowDynamicRange) {
++            return false;
++        }
++
++        // A default profile gives values without an override. The game does not use default profiles.
++        VolumeManager volumes = VolumeManager.instance;
++        if (volumes.globalDefaultProfile != null || volumes.qualityDefaultProfile != null ||
++            volumes.customDefaultProfiles is { Count: > 0 }) {
++            return false;
++        }
++
++        // RecordRenderGraph reads these components from the stack before it calls RenderPostProcess.
++        if (pass.m_DepthOfField.IsActive() || pass.m_MotionBlur.IsActive() || pass.m_RadialBlur.IsActive() ||
++            pass.m_PaniniProjection.IsActive() || pass.m_Bloom.IsActive() || pass.m_BloomEnhanced.IsActive() ||
++            pass.m_LensDistortion.IsActive() || pass.m_ChromaticAberration.IsActive() || pass.m_Vignette.IsActive() ||
++            pass.m_ColorLookup.IsActive() || pass.m_ColorAdjustments.IsActive() || pass.m_Tonemapping.IsActive() ||
++            pass.m_FilmGrain.IsActive()) {
++            return false;
++        }
++
++        // A volume parameter changes the image only when a volume sets it. The default values do nothing.
++        // This also covers the inputs of the color grading LUT, for example ColorCurves.
++        foreach (VolumeComponent component in volumes.stack.components.Values) {
++            if (!HasOverride(component)) {
++                continue;
++            }
++
++            switch (component) {
++                case Owlcat.Runtime.Visual.Overrides.LiftGammaGain liftGammaGain when !liftGammaGain.IsActive():
++                    continue;
++                case Owlcat.Runtime.Visual.Overrides.Daltonization daltonization when IsNeutral(daltonization):
++                    continue;
++                default:
++                    return false;
++            }
++        }
++
++        return true;
++    }
++
++    private static bool HasOverride(VolumeComponent component) {
++        var parameters = component.parameters;
++        for (int i = 0; i < parameters.Count; i++) {
++            if (parameters[i].overrideState) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    // The game puts the brightness and the contrast settings into Daltonization. 0.5 is the default value of both.
++    private static bool IsNeutral(Owlcat.Runtime.Visual.Overrides.Daltonization daltonization) =>
++        daltonization.ProtanopiaFactor.value == 0f &&
++        daltonization.DeuteranopiaFactor.value == 0f &&
++        daltonization.TritanopiaFactor.value == 0f &&
++        daltonization.BrightnessFactor.value == 0.5f &&
++        daltonization.ContrastFactor.value == 0.5f;
++}
++
 +[HarmonyPatch]
 +public static class PatchFullResolutionCustomPostProcessing {
 +    // CustomPostProcessPass (warp corruption, insanity, warp impact and other effects) runs after the upscale.
@@ -1077,7 +1157,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..50a45e8ccd8729213ea03225dce83a11
  [HarmonyPatch]
  public static class PatchMipBias {
      [HarmonyPostfix]
-@@ -197,7 +449,7 @@ public static class PatchMipBias {
+@@ -197,7 +529,7 @@ public static class PatchMipBias {
      public static void SetCameraShaderVariablesPass_Setup(SetCameraShaderVariablesPassData data, ref RenderingData renderingData) {
          if (Util.CanApplyPipelineChanges(renderingData.CameraData)) {
              float mipBiasBaseOffset = Mathf.Log((float)renderingData.CameraData.ScaledCameraTargetViewportSize.x / renderingData.CameraData.NonScaledCameraTargetViewportSize.x, 2);
@@ -1086,7 +1166,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..50a45e8ccd8729213ea03225dce83a11
              Vector2 mipBias = new(mipBiasOffset, Mathf.Pow(2.0f, mipBiasOffset));
              data.GlobalMipBias = mipBias;
              EnhancedGraphics.GlobalMipBias = mipBias;
-@@ -297,6 +549,11 @@ public static class PatchJitter {
+@@ -297,6 +629,11 @@ public static class PatchJitter {
              Vector2 displayResolution = cameraData.NonScaledCameraTargetViewportSize;
              Vector2Int renderResolution = cameraData.ScaledCameraTargetViewportSize;
  

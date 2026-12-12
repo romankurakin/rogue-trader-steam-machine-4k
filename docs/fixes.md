@@ -52,6 +52,28 @@ All the changes are in `mod/patches/enhancedgraphics.patch`. This page tells wha
 - **Unload.** In a debug build, the unload function also removes the frame callback. The release build cannot
   unload the mod.
 
+## Performance
+
+The GPU sets the frame rate on the Steam Machine. These changes make the GPU time shorter and keep the image.
+We measured the time of each pass with Direct3D 11 timestamp queries in the bridge of the voidship and in a combat,
+FSR mode Quality.
+
+- **Final copy of the main camera.** After the upscale, the frame has the display resolution, but the game still
+  sends it through the pass of its FSR 1. That pass copies the frame into a temporary texture and back, and adds
+  the dithering of the game. The mod does not run this pass when the frame fills the full buffer. The last camera
+  of the stack (the UI camera) adds the dithering when it writes the frame to the back buffer.
+- **NaN filter input.** The NaN filter reads the color texture of the game directly. Before, it read a copy of the
+  texture. This saves 0.3 ms.
+- **Post-processing of the UI camera.** The UI camera comes after the main camera. The game runs the
+  post-processing again for it on the full 3840x2160 frame: StopNaN (it also changes the frame to sRGB), the Uber
+  pass (it changes the frame back) and Daltonization (the brightness, the contrast and the color blind modes).
+  When no volume setting can change the frame, the mod does not record these passes. This is the case with the
+  default display settings. When you change the gamma, the brightness, the contrast or a color blind mode, the
+  passes run again. The UI camera needs 1.3 ms instead of 3.1 ms. The frame time goes from 29.3 ms to 27.7 ms on
+  the bridge and from 30.6 ms to 29.0 ms in the combat. The difference in the image is 0.6 of one 8-bit level.
+  This is less than the noise of the dithering between two frames. The skipped passes round the colors through an
+  8-bit color table, thus the frame without them is a little more accurate.
+
 ## Graphics menu
 
 The mod adds the row "FSR version" (FSR 3.1 or FSR 1) above "FSR mode" in the graphics menu of the game.
