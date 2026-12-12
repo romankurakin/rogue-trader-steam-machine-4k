@@ -690,7 +690,7 @@ index 49c886fe66dde0bab8f740a63803af13b4bb7a3b..26a5aa010c343d640fd04dc6a15e3d7b
 +    private static float _fieldOfView;
 +}
 diff --git a/Mod/Game/Patches.cs b/Mod/Game/Patches.cs
-index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56abbebb325 100644
+index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..50a45e8ccd8729213ea03225dce83a11b54f23e8 100644
 --- a/Mod/Game/Patches.cs
 +++ b/Mod/Game/Patches.cs
 @@ -3,6 +3,9 @@ using Owlcat.Runtime.Visual.Waaagh;
@@ -784,23 +784,99 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
      [HarmonyPostfix]
      [HarmonyPatch(typeof(RenderGraphResources), nameof(RenderGraphResources.ImportCameraData))]
      private static void RenderGraphResources_ImportCameraData(RenderGraphResources __instance, ref CameraData cameraData) {
-@@ -75,13 +97,57 @@ public static class PatchCustomUpscalePass {
+@@ -74,14 +96,131 @@ public static class PatchCustomUpscalePass {
+ 
      [HarmonyPostfix]
      [HarmonyPatch(typeof(FinalBlitPass), nameof(FinalBlitPass.Setup))]
-     private static void FinalBlitPass_Setup(ref FinalBlitPass.PassData data, ref RenderingData renderingData) {
+-    private static void FinalBlitPass_Setup(ref FinalBlitPass.PassData data, ref RenderingData renderingData) {
 -        if (Util.CanApplyPipelineChanges(renderingData.CameraData) && data.IntermediateBlitType == FinalBlitPass.IntermediateBlitType.Easu) {
+-            data.IntermediateBlitType = FinalBlitPass.IntermediateBlitType.NearestNeighbour;
++    private static void FinalBlitPass_Setup(FinalBlitPass __instance, ref FinalBlitPass.PassData data, ref RenderingData renderingData) {
 +        if (!Util.CanApplyPipelineChanges(renderingData.CameraData)) {
++            if (PatchCameraColorBufferAccess.DispatchedUpscale &&
++                renderingData.CameraData.CameraResolveTargetBufferType == CameraResolveTargetType.Backbuffer) {
++                ApplyDeferredDithering(__instance, ref data);
++            }
 +            return;
 +        }
-+
-+        // The frame has the display resolution already. Copy it, do not enlarge it with FSR 1.
-+        if (data.IntermediateBlitType == FinalBlitPass.IntermediateBlitType.Easu) {
-             data.IntermediateBlitType = FinalBlitPass.IntermediateBlitType.NearestNeighbour;
-         }
 +
 +        // FSR 3.1 sharpens the frame with the FSR sharpness of the game. Do not sharpen it a second time here.
 +        // The game applies this sharpening for its own FSR 1.
 +        data.ApplyRcas = false;
++
++        // The game uses this pass to enlarge the frame with FSR 1. After the upscale of the mod, the frame has the
++        // display resolution already, and the pass only copies it. Each copy of a 3840x2160 frame costs GPU time.
++        if (data.IntermediateBlitType != FinalBlitPass.IntermediateBlitType.Easu || !PatchCameraColorBufferAccess.DispatchedUpscale) {
++            return;
++        }
++
++        // With film grain, keep the temporary texture. A draw cannot read the texture that it writes.
++        data.IntermediateBlitType = FinalBlitPass.IntermediateBlitType.NearestNeighbour;
++        if (data.ApplyFilmGrain) {
++            return;
++        }
++
++        if (renderingData.CameraData.CameraResolveTargetBufferType == CameraResolveTargetType.NonScaled) {
++            // An overlay camera (for example, the UI camera) comes after this camera. The input and the output are
++            // the same buffer. The pass copies the frame into a temporary texture and back. It only adds the
++            // dithering of the game. Do not run the pass if the output area is the full buffer. The last camera of
++            // the stack writes the frame to the back buffer in one draw. That draw adds the dithering.
++            Vector2Int size = renderingData.CameraData.NonScaledCameraTargetViewportSize;
++            Rect viewport = data.OutputViewport;
++            bool fullBuffer = viewport.x == 0 && viewport.y == 0 && (int)viewport.width == size.x && (int)viewport.height == size.y;
++            if (fullBuffer && (!data.ApplyDithering || s_LastBlitCanDither)) {
++                DeferredDithering = data.ApplyDithering;
++                data.ApplyDithering = false;
++                data.IntermediateBlitType = FinalBlitPass.IntermediateBlitType.None;
++                data.OutputTexture = TextureHandle.nullHandle;
++            }
++        } else {
++            // The output is the back buffer, not the input. One draw is sufficient.
++            data.IntermediateBlitType = FinalBlitPass.IntermediateBlitType.None;
++        }
++    }
++
++    // The last camera of the stack adds the dithering that the main camera did not add. The dithering of the game
++    // needs the blue noise textures of the pass. Without them, the main camera keeps its dithering from the next
++    // frame on.
++    private static void ApplyDeferredDithering(FinalBlitPass pass, ref FinalBlitPass.PassData data) {
++        Texture2D[] blueNoise = pass.m_PostProcessData?.Textures?.BlueNoise16LTex;
++        s_LastBlitCanDither = blueNoise != null && blueNoise.Length > 0 && blueNoise.All(t => t != null) &&
++            !data.ApplyFilmGrain;
++        if (DeferredDithering && s_LastBlitCanDither) {
++            data.ApplyDithering = true;
++        }
++
++        DeferredDithering = false;
++    }
++
++    // Call it when a camera stack starts. If no camera of the last stack added the dithering that the main camera
++    // did not add, the main camera keeps its dithering again.
++    internal static void StartCameraStack() {
++        if (DeferredDithering) {
++            s_LastBlitCanDither = false;
++        }
++
++        DeferredDithering = false;
++    }
++
++    // The main camera did not add its dithering. One camera stack has only one main camera.
++    private static bool DeferredDithering;
++
++    // The last camera of the stack can add the dithering. The value comes from the frame before.
++    private static bool s_LastBlitCanDither;
++
++    // FinalBlitPass_Setup removes the output when the pass has nothing to do. Then only set the camera matrices back,
++    // as the pass does at its end.
++    [HarmonyPrefix]
++    [HarmonyPatch(typeof(FinalBlitPass), "Render")]
++    private static bool FinalBlitPass_Render(FinalBlitPass.PassData data, RenderGraphContext context) {
++        if (data.OutputTexture.IsValid()) {
++            return true;
++        }
++
++        context.cmd.SetViewProjectionMatrices(data.ViewMatrixToRestore, data.ProjectionMatrixToRestore);
++        return false;
 +    }
 +
 +    // The cloth mask uses the highlighter shader of the outlines. Returns null if the renderer has no outlines.
@@ -836,7 +912,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
 +
 +        if (!hasObject) {
 +            queue.Insert(insertAt, renderer.m_ObjectMotionVectorsPass);
-+        }
+         }
      }
  
      private static UpscalePass _upscalePass;
@@ -844,7 +920,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
  }
  
  [HarmonyPatch]
-@@ -89,7 +155,9 @@ public static class PatchUpscaleResolution {
+@@ -89,7 +228,9 @@ public static class PatchUpscaleResolution {
      [HarmonyPostfix]
      [HarmonyPatch(typeof(CameraData), nameof(CameraData.NonScaledCameraTargetViewportSize), MethodType.Getter)]
      private static void CameraData__NonScaledCameraTargetViewportSize(in CameraData __instance, ref Vector2Int __result) {
@@ -855,7 +931,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
              Vector2 display = EnhancedGraphics.Preset.DisplayResolution;
              __result = new((int)display.x, (int)display.y);
          }
-@@ -98,7 +166,7 @@ public static class PatchUpscaleResolution {
+@@ -98,7 +239,7 @@ public static class PatchUpscaleResolution {
      [HarmonyPostfix]
      [HarmonyPatch(typeof(CameraData), nameof(CameraData.ScaledCameraTargetViewportSize), MethodType.Getter)]
      private static void CameraData__ScaledCameraTargetViewportSize(in CameraData __instance, ref Vector2Int __result) {
@@ -864,7 +940,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
              Vector2 render = EnhancedGraphics.Preset.RenderResolution;
              __result = new((int)render.x, (int)render.y);
          }
-@@ -108,6 +176,15 @@ public static class PatchUpscaleResolution {
+@@ -108,6 +249,15 @@ public static class PatchUpscaleResolution {
      [HarmonyPatch(typeof(WaaaghPipeline), nameof(WaaaghPipeline.InitializeCameraData))]
      // This is called in multiple places: primary one is RenderCameraStack, for only the first camera.
      private static void WaaaghPipeline_InitializeCameraData(RenderGraph ___m_RenderGraph, ref CameraData cameraData) {
@@ -880,18 +956,22 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
          TextureDesc desc = Util.CreateColorTargetDesc("CameraColorUpscaled", cameraData.CameraTargetDescriptor, cameraData.NonScaledCameraTargetViewportSize);
          if (!EnhancedGraphics.CameraColorUpscaled.IsValid()) {
              EnhancedGraphics.CameraColorUpscaled = ___m_RenderGraph.CreateSharedTexture(desc, explicitRelease: true);
-@@ -165,9 +242,57 @@ public static class PatchCameraColorBufferAccess {
+@@ -163,11 +313,61 @@ public static class PatchCameraColorBufferAccess {
+     [HarmonyPatch(typeof(WaaaghPipeline), nameof(WaaaghPipeline.RenderCameraStack))]
+     private static void WaaaghPipeline_RenderCameraStack() {
          _dispatchedUpscale = false;
-     }
- 
++        PatchCustomUpscalePass.StartCameraStack();
++    }
++
 +    // A camera that renders outside a camera stack starts a new upscale.
 +    // Overlay cameras in a stack keep the flag: one stack has only one upscale.
 +    [HarmonyPrefix]
 +    [HarmonyPatch(typeof(WaaaghPipeline), nameof(WaaaghPipeline.RenderSingleCamera), [typeof(ScriptableRenderContext), typeof(Camera)])]
 +    private static void WaaaghPipeline_RenderSingleCamera() {
 +        _dispatchedUpscale = false;
-+    }
-+
++        PatchCustomUpscalePass.StartCameraStack();
+     }
+ 
 +    internal static bool DispatchedUpscale => _dispatchedUpscale;
 +
      private static bool _dispatchedUpscale;
@@ -938,7 +1018,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
  [HarmonyPatch]
  public static class PatchFullResolutionPostProcessing {
      [HarmonyTranspiler]
-@@ -190,6 +315,58 @@ public static class PatchFullResolutionPostProcessing {
+@@ -190,6 +390,58 @@ public static class PatchFullResolutionPostProcessing {
          } : current;
  }
  
@@ -997,7 +1077,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
  [HarmonyPatch]
  public static class PatchMipBias {
      [HarmonyPostfix]
-@@ -197,7 +374,7 @@ public static class PatchMipBias {
+@@ -197,7 +449,7 @@ public static class PatchMipBias {
      public static void SetCameraShaderVariablesPass_Setup(SetCameraShaderVariablesPassData data, ref RenderingData renderingData) {
          if (Util.CanApplyPipelineChanges(renderingData.CameraData)) {
              float mipBiasBaseOffset = Mathf.Log((float)renderingData.CameraData.ScaledCameraTargetViewportSize.x / renderingData.CameraData.NonScaledCameraTargetViewportSize.x, 2);
@@ -1006,7 +1086,7 @@ index 43bf2b5b7d7cc1cbe4c79552c67a205b8d417b54..1a6a3303a7a8a7f244539f0e0c29d56a
              Vector2 mipBias = new(mipBiasOffset, Mathf.Pow(2.0f, mipBiasOffset));
              data.GlobalMipBias = mipBias;
              EnhancedGraphics.GlobalMipBias = mipBias;
-@@ -297,6 +474,11 @@ public static class PatchJitter {
+@@ -297,6 +549,11 @@ public static class PatchJitter {
              Vector2 displayResolution = cameraData.NonScaledCameraTargetViewportSize;
              Vector2Int renderResolution = cameraData.ScaledCameraTargetViewportSize;
  
@@ -2361,10 +2441,10 @@ index 151a6ada9f30c764c4e06c2c157ad93154842a1f..4ee0c49d6b666d739840f84f2f3e7f7f
          SetupConsole();
  #endif
 diff --git a/Native/src/Services/DLSS.cpp b/Native/src/Services/DLSS.cpp
-index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..35adc9d6ec13ce62c39a67dcb602e92157a53b6d 100644
+index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..7ee2060d2efb8bf920e2f3933c3f4714206995b2 100644
 --- a/Native/src/Services/DLSS.cpp
 +++ b/Native/src/Services/DLSS.cpp
-@@ -1,307 +1,566 @@
+@@ -1,307 +1,569 @@
 -#include <d3d11.h>
 +#include <d3d11_1.h>
  #include <nvsdk_ngx.h>
@@ -2464,7 +2544,7 @@ index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..35adc9d6ec13ce62c39a67dcb602e921
 +int GetQualityModes_Impl(uint32_t finalWidth, uint32_t finalHeight, QualityMode* outQualityModes);
 +bool EnsureFeature(const Packet& packet);
 +void ReleaseFeature();
-+void RunPacket(const Packet& packet);
++void RunPacket(const Packet& packet, bool cleanState);
 +void OnRender(void* data);
 +
 +QualityMode Normalize(const QualityMode& mode)
@@ -2787,6 +2867,9 @@ index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..35adc9d6ec13ce62c39a67dcb602e921
 +    ContextStateScope(const ContextStateScope&) = delete;
 +    ContextStateScope& operator=(const ContextStateScope&) = delete;
 +
++    // True if the scope uses the clean state object. Then the context has no bindings of Unity.
++    bool IsClean() const { return _previous != nullptr; }
++
 +private:
 +    // Makes the clean state object one time. Returns false if the device cannot make it.
 +    static bool EnsureCleanState(ID3D11DeviceContext* context)
@@ -3022,7 +3105,7 @@ index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..35adc9d6ec13ce62c39a67dcb602e921
 +        // NGX can change the state of the context when it makes the feature. Keep the state of Unity for both.
 +        ContextStateScope scope(D3D11::GetImmediateContext());
 +        if (EnsureFeature(*packet)) {
-+            RunPacket(*packet);
++            RunPacket(*packet, scope.IsClean());
 +        }
 +    }
  
@@ -3046,8 +3129,8 @@ index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..35adc9d6ec13ce62c39a67dcb602e921
  }
  
 -void DLSS::Evaluate_Impl(RenderResource colorIn, RenderResource colorOut, float sharpness, const EvaluationParams* params)
-+// Render thread, with _ngxLock and a ContextStateScope.
-+void DLSS::RunPacket(const Packet& packet)
++// Render thread, with _ngxLock and a ContextStateScope. cleanState is ContextStateScope::IsClean().
++void DLSS::RunPacket(const Packet& packet, bool cleanState)
  {
 -    std::scoped_lock _(_dlssState.Lock);
 -    if (_dlssState.PendingEvalParams)
@@ -3096,7 +3179,7 @@ index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..35adc9d6ec13ce62c39a67dcb602e921
 -    assert(params);
 -    assert(params->DepthIn);
 -    assert(params->MvecIn);
-+    ID3D11Resource* color = NanGuard::Apply(context, packet.Color.Get());
++    ID3D11Resource* color = NanGuard::Apply(context, packet.Color.Get(), cleanState);
  
      NVSDK_NGX_D3D11_DLSS_Eval_Params evalParams = {
          .Feature = {
@@ -3150,7 +3233,7 @@ index c3a12cd27b046ce175862e05e4a3f02c0c8569bb..35adc9d6ec13ce62c39a67dcb602e921
      IDXGIAdapter* adapter = D3D11::GetAdapter();
  
      const NVSDK_NGX_FeatureCommonInfo featureCommonInfo = {
-@@ -331,134 +590,96 @@ void DLSS::Initialize(ID3D11Device* device, ID3D11DeviceContext* immediateContex
+@@ -331,134 +593,96 @@ void DLSS::Initialize(ID3D11Device* device, ID3D11DeviceContext* immediateContex
      };
  
      NVSDK_NGX_FeatureRequirement requirement = {};
@@ -3389,10 +3472,10 @@ index 5169225e8177e0b47e823f3243bce4dc6ca2b86c..42d3fc9d892deca9f619968d2641b4e2
  struct QualityMode {
 diff --git a/Native/src/Services/NanGuard.cpp b/Native/src/Services/NanGuard.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388a5212c7e
+index 0000000000000000000000000000000000000000..59cf4c5a88aaa34e36d40ca2a5d33b37bb85c7b6
 --- /dev/null
 +++ b/Native/src/Services/NanGuard.cpp
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,291 @@
 +#include <d3d11.h>
 +#include <wrl/client.h>
 +
@@ -3413,8 +3496,13 @@ index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388
 +    // After a failure, the filter stays off until the game restarts. The upscaler then gets the original color.
 +    bool Disabled = false;
 +    ComPtr<ID3D11ComputeShader> Shader;
-+    // A copy of the input. A copy operation is not affected by the bindings of Unity. Thus the shader can read
-+    // the copy, also when Unity still has the input bound as a render target.
++    // The last input texture and the view that the shader reads it with. The view keeps a reference to the texture.
++    // Thus a different texture cannot get the same address while the view exists.
++    ComPtr<ID3D11Resource> Input;
++    ComPtr<ID3D11ShaderResourceView> InputSrv;
++    // The view of the input failed for this input size and format. Then use the copy.
++    bool DirectFailed = false;
++    // A copy of the input, only if a shader cannot read the input (no D3D11_BIND_SHADER_RESOURCE).
 +    ComPtr<ID3D11Texture2D> Copy;
 +    ComPtr<ID3D11ShaderResourceView> CopySrv;
 +    ComPtr<ID3D11Texture2D> Output;
@@ -3461,17 +3549,66 @@ index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388
 +    LOG_ERROR("The NaN filter is off: {}.\n", reason);
 +}
 +
-+// Makes the copy and the output textures again when the size or the format of the input changes.
++bool CanReadDirectly(const D3D11_TEXTURE2D_DESC& inputDesc)
++{
++    return (inputDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
++}
++
++D3D11_SHADER_RESOURCE_VIEW_DESC MakeSrvDesc(DXGI_FORMAT readFormat)
++{
++    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
++    srvDesc.Format = readFormat;
++    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++    srvDesc.Texture2D.MipLevels = 1;
++    return srvDesc;
++}
++
++// Makes the output texture again when the size or the format of the input changes.
 +bool EnsureTextures(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& inputDesc, DXGI_FORMAT readFormat)
 +{
 +    if (_filter.Output && SameInput(_filter.InputDesc, inputDesc)) {
 +        return true;
 +    }
 +
++    _filter.Input.Reset();
++    _filter.InputSrv.Reset();
++    _filter.DirectFailed = false;
 +    _filter.Copy.Reset();
 +    _filter.CopySrv.Reset();
 +    _filter.Output.Reset();
 +    _filter.OutputUav.Reset();
++
++    D3D11_TEXTURE2D_DESC outputDesc = {};
++    outputDesc.Width = inputDesc.Width;
++    outputDesc.Height = inputDesc.Height;
++    outputDesc.MipLevels = 1;
++    outputDesc.ArraySize = 1;
++    // Keep the format of the input if a compute shader can write it. Else use RGBA16F.
++    outputDesc.Format = SupportsTypedUavStore(device, readFormat) ? readFormat : DXGI_FORMAT_R16G16B16A16_FLOAT;
++    outputDesc.SampleDesc.Count = 1;
++    outputDesc.Usage = D3D11_USAGE_DEFAULT;
++    outputDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
++
++    if (FAIL(device->CreateTexture2D(&outputDesc, nullptr, &_filter.Output))) {
++        return false;
++    }
++
++    if (FAIL(device->CreateUnorderedAccessView(_filter.Output.Get(), nullptr, &_filter.OutputUav))) {
++        return false;
++    }
++
++    _filter.InputDesc = inputDesc;
++    LOG_INFO("NaN filter: {}x{}, input format {}, output format {}.\n",
++        inputDesc.Width, inputDesc.Height, static_cast<int>(inputDesc.Format), static_cast<int>(outputDesc.Format));
++    return true;
++}
++
++// Makes the copy of the input one time for each input size. Only the copy path needs it.
++bool EnsureCopy(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& inputDesc, DXGI_FORMAT readFormat)
++{
++    if (_filter.Copy) {
++        return true;
++    }
 +
 +    D3D11_TEXTURE2D_DESC copyDesc = {};
 +    copyDesc.Width = inputDesc.Width;
@@ -3488,32 +3625,50 @@ index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388
 +        return false;
 +    }
 +
-+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-+    srvDesc.Format = readFormat;
-+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-+    srvDesc.Texture2D.MipLevels = 1;
-+
++    const D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = MakeSrvDesc(readFormat);
 +    if (FAIL(device->CreateShaderResourceView(_filter.Copy.Get(), &srvDesc, &_filter.CopySrv))) {
++        _filter.Copy.Reset();
 +        return false;
 +    }
 +
-+    // Keep the format of the input if a compute shader can write it. Else use RGBA16F.
-+    D3D11_TEXTURE2D_DESC outputDesc = copyDesc;
-+    outputDesc.Format = SupportsTypedUavStore(device, readFormat) ? readFormat : DXGI_FORMAT_R16G16B16A16_FLOAT;
-+    outputDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-+
-+    if (FAIL(device->CreateTexture2D(&outputDesc, nullptr, &_filter.Output))) {
-+        return false;
-+    }
-+
-+    if (FAIL(device->CreateUnorderedAccessView(_filter.Output.Get(), nullptr, &_filter.OutputUav))) {
-+        return false;
-+    }
-+
-+    _filter.InputDesc = inputDesc;
-+    LOG_INFO("NaN filter: {}x{}, input format {}, output format {}.\n",
-+        inputDesc.Width, inputDesc.Height, static_cast<int>(inputDesc.Format), static_cast<int>(outputDesc.Format));
++    LOG_INFO("NaN filter: reads a copy of the input.\n");
 +    return true;
++}
++
++// Returns the view of the input for the shader, or null. Uses the input directly if possible, else a copy.
++ID3D11ShaderResourceView* GetInputView(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Resource* color,
++    const D3D11_TEXTURE2D_DESC& inputDesc, DXGI_FORMAT readFormat, bool cleanState)
++{
++    // In a clean context state, Unity has no bindings. Thus no render target and no unordered access view of Unity
++    // can block the view of the input, and a copy of the full frame is not necessary.
++    if (cleanState && CanReadDirectly(inputDesc) && !_filter.DirectFailed) {
++        if (_filter.Input.Get() == color) {
++            return _filter.InputSrv.Get();
++        }
++
++        _filter.Input.Reset();
++        _filter.InputSrv.Reset();
++        const D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = MakeSrvDesc(readFormat);
++        if (SUCCEEDED(device->CreateShaderResourceView(color, &srvDesc, &_filter.InputSrv))) {
++            _filter.Input = color;
++            return _filter.InputSrv.Get();
++        }
++        _filter.InputSrv.Reset();
++        _filter.DirectFailed = true;
++        LOG_INFO("NaN filter: cannot make the view of the input. Reads a copy of the input.\n");
++    }
++
++    // Release the view of the last input. The view keeps the texture of Unity in memory.
++    _filter.Input.Reset();
++    _filter.InputSrv.Reset();
++
++    // A copy operation is not affected by the bindings of Unity.
++    if (!EnsureCopy(device, inputDesc, readFormat)) {
++        return nullptr;
++    }
++
++    context->CopySubresourceRegion(_filter.Copy.Get(), 0, 0, 0, 0, color, 0, nullptr);
++    return _filter.CopySrv.Get();
 +}
 +
 +// Keeps the compute shader state of Unity and sets it again at the end of the scope.
@@ -3531,11 +3686,15 @@ index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388
 +
 +    ~ComputeStateScope()
 +    {
++        // Remove the input view first, then set the views of Unity: first the unordered access view, then the shader
++        // resource view. D3D11 does not bind a view of a texture that is bound as an unordered access view.
++        ID3D11ShaderResourceView* noSrvs[] = { nullptr };
 +        ID3D11ShaderResourceView* srvs[] = { _srv.Get() };
 +        ID3D11UnorderedAccessView* uavs[] = { _uav.Get() };
 +        _context->CSSetShader(_shader.Get(), nullptr, 0);
-+        _context->CSSetShaderResources(0, 1, srvs);
++        _context->CSSetShaderResources(0, 1, noSrvs);
 +        _context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
++        _context->CSSetShaderResources(0, 1, srvs);
 +    }
 +
 +    ComputeStateScope(const ComputeStateScope&) = delete;
@@ -3550,7 +3709,7 @@ index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388
 +
 +}
 +
-+ID3D11Resource* NanGuard::Apply(ID3D11DeviceContext* context, ID3D11Resource* color)
++ID3D11Resource* NanGuard::Apply(ID3D11DeviceContext* context, ID3D11Resource* color, bool cleanState)
 +{
 +    if (_filter.Disabled || !context || !color) {
 +        return color;
@@ -3567,6 +3726,9 @@ index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388
 +    const DXGI_FORMAT readFormat = GetFloatFormat(inputDesc.Format);
 +    if (readFormat == DXGI_FORMAT_UNKNOWN || inputDesc.SampleDesc.Count != 1 || inputDesc.ArraySize != 1) {
 +        // UNORM formats cannot keep NaN. The filter does not support multisampled textures and arrays.
++        // Release the view of the last input. The view keeps the texture of Unity in memory.
++        _filter.Input.Reset();
++        _filter.InputSrv.Reset();
 +        return color;
 +    }
 +
@@ -3585,16 +3747,21 @@ index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388
 +        return color;
 +    }
 +
-+    context->CopySubresourceRegion(_filter.Copy.Get(), 0, 0, 0, 0, color, 0, nullptr);
++    ID3D11ShaderResourceView* inputSrv = GetInputView(device.Get(), context, color, inputDesc, readFormat, cleanState);
++    if (!inputSrv) {
++        Disable("cannot make the copy of the input");
++        return color;
++    }
 +
 +    {
 +        ComputeStateScope scope(context);
 +
-+        ID3D11ShaderResourceView* srvs[] = { _filter.CopySrv.Get() };
++        // Set the output first. D3D11 does not bind a view of a texture that is bound as an unordered access view.
 +        ID3D11UnorderedAccessView* uavs[] = { _filter.OutputUav.Get() };
++        ID3D11ShaderResourceView* srvs[] = { inputSrv };
 +        context->CSSetShader(_filter.Shader.Get(), nullptr, 0);
-+        context->CSSetShaderResources(0, 1, srvs);
 +        context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
++        context->CSSetShaderResources(0, 1, srvs);
 +        context->Dispatch((inputDesc.Width + GroupSize - 1) / GroupSize, (inputDesc.Height + GroupSize - 1) / GroupSize, 1);
 +    }
 +
@@ -3602,10 +3769,10 @@ index 0000000000000000000000000000000000000000..93d80316e44a62ff273e825bdd62b388
 +}
 diff --git a/Native/src/Services/NanGuard.hpp b/Native/src/Services/NanGuard.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4db0c3a5c6134068199f4bb71d5b4ea538e2693a
+index 0000000000000000000000000000000000000000..d36aab5f2382225e61bdd96798f0069086a5cbe2
 --- /dev/null
 +++ b/Native/src/Services/NanGuard.hpp
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,14 @@
 +#pragma once
 +
 +struct ID3D11DeviceContext;
@@ -3613,9 +3780,11 @@ index 0000000000000000000000000000000000000000..4db0c3a5c6134068199f4bb71d5b4ea5
 +
 +namespace NanGuard {
 +
-+// Render thread. Copies the color texture into a texture of the mod and replaces NaN and infinite values.
++// Render thread. Writes the color texture into a texture of the mod and replaces NaN and infinite values.
 +// Returns the clean texture. If the filter cannot run, returns the original texture.
-+ID3D11Resource* Apply(ID3D11DeviceContext* context, ID3D11Resource* color);
++// cleanState: the context has a clean state (no bindings of Unity). Then the filter reads the input directly.
++// Else it reads a copy of the input.
++ID3D11Resource* Apply(ID3D11DeviceContext* context, ID3D11Resource* color, bool cleanState);
 +
 +}
 diff --git a/Native/src/Services/Platform/D3D11.hpp b/Native/src/Services/Platform/D3D11.hpp
